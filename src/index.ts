@@ -5175,6 +5175,51 @@ function createServer() {
 	);
 
 	server.registerTool(
+		"manage_storefront_content",
+		{
+			description: "Inspect, preview, or apply edits to supported native content fields on published Blindmotion pages and products. Uses separate staging and live storefront-content identities. Supports titles, excerpts, and native bodies where available; prices, checkout settings and Elementor layouts are outside this action.",
+			inputSchema: z.object({
+				environment: z.enum(["staging", "live"]),
+				id: z.number().int().positive().safe(),
+				action: z.enum(["inspect", "preview", "apply"]),
+				revision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+				plan: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+				changes: z.object({
+					post_title: z.string().max(1000).optional(),
+					post_excerpt: z.string().max(100000).optional(),
+					post_content: z.string().max(100000).optional(),
+				}).strict().optional(),
+			}).strict(),
+		},
+		async ({ environment, id, action, revision, plan, changes }) => {
+			if (action !== "inspect" && (!revision || !changes || Object.keys(changes).length === 0)) {
+				throw new Error("Preview and apply require the inspected revision and content changes.");
+			}
+			if (action === "apply" && !plan) throw new Error("Apply requires the exact preview plan.");
+			const settings = env as unknown as Record<string, string | undefined>;
+			const prefix = environment === "staging" ? "WP_STAGING_STOREFRONT" : "WP_LIVE_STOREFRONT";
+			const username = settings[prefix + "_USERNAME"];
+			const password = settings[prefix + "_APPLICATION_PASSWORD"];
+			if (!username || !password) throw new Error("The dedicated " + environment + " storefront content identity has not been configured.");
+			const host = environment === "staging" ? "staging-online.blindmotion.com.au" : "online.blindmotion.com.au";
+			const response = await fetch("https://" + host + "/wp-json/blindmotion-storefront/v1/content/" + id, {
+				method: action === "inspect" ? "GET" : "POST",
+				headers: {
+					Authorization: "Basic " + btoa(username + ":" + password),
+					Accept: "application/json",
+					...(action === "inspect" ? {} : { "Content-Type": "application/json" }),
+				},
+				...(action === "inspect" ? {} : { body: JSON.stringify({ action, revision, plan, changes }) }),
+				cache: "no-store",
+				redirect: "manual",
+				signal: AbortSignal.timeout(15000),
+			});
+			if (!response.ok) throw new Error("Storefront content request failed (HTTP " + response.status + "). Inspect again if the content changed.");
+			return toolResult(await response.json());
+		},
+	);
+
+	server.registerTool(
 		"manage_live_site_banner_guarded",
 		{
 			description: `Inspect, preview or apply one exact live Blindmotion Offer Banner 1 change. The tool is fixed to ACF field offer_banner_1 (field_675939fdb3e5c) on the Global Prices & Banners options page. Preview requires the exact current stored HTML, hash-locks the field and rendered homepage state, and performs no write. Apply revalidates the field, writes only that ACF option, verifies exact ACF read-back plus public homepage rendering, and restores the prior value if verification fails. It cannot change coupons, prices, products, other ACF fields or arbitrary Elementor content. Apply requires exact confirmation: ${SITE_BANNER_CHANGE_CONFIRMATION}`,
