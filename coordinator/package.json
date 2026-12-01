@@ -1,0 +1,25 @@
+{
+  "name": "blindmotion-coordinator-staging",
+  "version": "0.9.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:runtime": "node test/native-runtime.mjs && node test/pr-runtime.mjs && node test/recovery-gate-runtime.mjs && node test/workspace-agent-runtime.mjs",
+    "test:failures": "node test/failure-runtime.mjs",
+    "test:commissioning": "node test/commissioning-fault-runtime.mjs",
+    "test:heartbeat": "node test/heartbeat-runtime.mjs",
+    "test:intake": "node test/intake-runtime.mjs",
+    "test:ai-runtime": "node test/cloudflare-ai-runtime.mjs",
+    "test:registered-ai": "node test/registered-ai-runtime.mjs",
+    "test:business-source": "node test/business-source-runtime.mjs",
+    "replay": "node replay.mjs"
+  },
+  "devDependencies": {
+    "miniflare": "4.20260730.0",
+    "wrangler": "4.142.0"
+  }
+}

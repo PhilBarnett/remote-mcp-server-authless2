@@ -4983,6 +4983,85 @@ export class CoordinatorBusinessReads extends WorkerEntrypoint {
 	}
 }
 
+
+const COORDINATOR_TEXT_SKU = "bm-coordinator-staging-text-acceptance";
+const COORDINATOR_TEXT_NAME = "Coordinator staging text acceptance";
+const coordinatorTextChanges = z.object({ short_description: z.string().max(1000) }).strict();
+
+async function coordinatorTextTarget(create = false): Promise<any> {
+	const find = async () => {
+		const response = await productImageWcFetch("staging", "products?sku=" + COORDINATOR_TEXT_SKU + "&status=any&per_page=2", true);
+		const products = await response.json<any[]>();
+		if (!Array.isArray(products) || products.length > 1) throw new Error("Staging test target identity conflict");
+		return products[0] ?? null;
+	};
+	let product = await find();
+	if (!product && create) {
+		const access = stagingProductImageAccess();
+		try {
+			const response = await fetch(access.baseUrl + "/wp-json/wc/v3/products", {
+				method: "POST", redirect: "manual",
+				headers: { Authorization: access.auth, Accept: "application/json", "Content-Type": "application/json" },
+				body: JSON.stringify({ name: COORDINATOR_TEXT_NAME, sku: COORDINATOR_TEXT_SKU,
+					status: "draft", catalog_visibility: "hidden", type: "simple", virtual: true,
+					regular_price: "0", description: "", short_description: "" }),
+				signal: AbortSignal.timeout(15000),
+			});
+			if (!response.ok) throw new Error("Staging test target create HTTP " + response.status);
+		} catch {
+			// The SKU is unique in WooCommerce. Reconcile an uncertain create before retry.
+			product = await find();
+			if (!product) throw new Error("Staging test target creation unconfirmed");
+		}
+		product = await find();
+	}
+	if (!product || product.name !== COORDINATOR_TEXT_NAME || product.sku !== COORDINATOR_TEXT_SKU ||
+		product.status !== "draft" || product.catalog_visibility !== "hidden" || !Number.isSafeInteger(product.id)) {
+		throw new Error("Expected draft-hidden staging test target is unavailable");
+	}
+	return product;
+}
+
+export class CoordinatorStagingText extends WorkerEntrypoint {
+	async ensureTarget() {
+		await coordinatorTextTarget(true);
+		return this.inspect();
+	}
+
+	async inspect() {
+		const product = await coordinatorTextTarget();
+		const content = await stagingPluginDeploymentRequest({ action: "inspect_content", product_id: product.id });
+		const plugin = await stagingPluginDeploymentRequest({ action: "inspect", plugin_slug: "blindmotion-plugin-deployment-bridge" });
+		if (content.environment !== "staging" || content.host !== "staging-online.blindmotion.com.au" ||
+			content.write_performed !== false || content.product_id !== product.id ||
+			plugin.environment !== "staging" || plugin.active !== true) throw new Error("Staging inspection identity mismatch");
+		return { id: product.id, sku: product.sku, status: product.status,
+			catalog_visibility: product.catalog_visibility, content, bridgeVersion: plugin.version };
+	}
+
+	async preview(input: unknown) {
+		const args = z.object({ expected_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+			changes: coordinatorTextChanges }).strict().parse(input);
+		const product = await coordinatorTextTarget();
+		const result = await stagingPluginDeploymentRequest({ action: "preview_content", product_id: product.id, ...args });
+		if (result.environment !== "staging" || result.host !== "staging-online.blindmotion.com.au" ||
+			result.product_id !== product.id || result.write_performed !== false) throw new Error("Staging preview identity mismatch");
+		return result;
+	}
+
+	async apply(input: unknown) {
+		const args = z.object({ expected_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+			plan_sha256: z.string().regex(/^[a-f0-9]{64}$/), changes: coordinatorTextChanges }).strict().parse(input);
+		const product = await coordinatorTextTarget();
+		const result = await stagingPluginDeploymentRequest({ action: "apply_content", product_id: product.id,
+			confirmation: "CONFIRM APPLY STAGING PRODUCT CONTENT", ...args });
+		if (result.environment !== "staging" || result.host !== "staging-online.blindmotion.com.au" ||
+			result.product_id !== product.id || result.write_performed !== true || result.verified !== true ||
+			result.rollback_protected !== true) throw new Error("Staging content write was not verified");
+		return result;
+	}
+}
+
 function createServer() {
 	const server = new McpServer({
 		name: "Blindmotion WooCommerce",
