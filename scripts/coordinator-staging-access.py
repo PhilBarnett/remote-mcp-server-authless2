@@ -147,6 +147,11 @@ def clean_completed_registration(settings, instance, token, opener):
     if assignments != expected or allowlist["text"] != "14ym01uz1g4":
         raise RuntimeError("Current registration differs from completed commissioning job")
     replacements = {"SCHEDULED_BUSINESS_ASSIGNMENTS": "[]", "ALLOWED_BUSINESS_TASK_IDS": ""}
+    return update_variables(bindings, replacements, token, opener)
+
+
+def update_variables(bindings, replacements, token, opener):
+    by_name = {b["name"]: b for b in bindings}
     next_bindings = [
         {"name": b["name"], "type": "plain_text", "text": replacements[b["name"]]}
         if b["name"] in replacements else {"name": b["name"], "type": "inherit"}
@@ -173,6 +178,37 @@ def clean_completed_registration(settings, instance, token, opener):
             "write": evidence, "readback": read_evidence}
 
 
+def activate_staging_text(settings, registration, token, opener):
+    expected_job = {"jobId": "bm-stage6-staging-text-01", "kind": "staging-text", "taskId": "14ym01uvyd5"}
+    if set(registration) != {"job", "opensAt", "closesAt"} or registration["job"] != expected_job:
+        raise RuntimeError("Staging text registration differs from accepted business assignment")
+    opens = datetime.datetime.fromisoformat(registration["opensAt"].replace("Z", "+00:00"))
+    closes = datetime.datetime.fromisoformat(registration["closesAt"].replace("Z", "+00:00"))
+    if opens.tzinfo != datetime.timezone.utc or closes.tzinfo != datetime.timezone.utc or closes <= opens:
+        raise RuntimeError("Invalid staging text start window")
+    bindings = settings["bindings"]
+    by_name = {b["name"]: b for b in bindings}
+    service = by_name.get("BLINDMOTION_STAGING_TEXT", {})
+    if len(by_name) != len(bindings) or any(by_name.get(name, {}).get("type") != "plain_text"
+            for name in ("SCHEDULED_BUSINESS_ASSIGNMENTS", "ALLOWED_BUSINESS_TASK_IDS")):
+        raise RuntimeError("Staging registration binding inventory changed")
+    if service.get("type") != "service" or service.get("entrypoint") != "CoordinatorStagingText":
+        raise RuntimeError("Reviewed staging text service binding is unavailable")
+    current = json.loads(by_name["SCHEDULED_BUSINESS_ASSIGNMENTS"]["text"])
+    allowed = by_name["ALLOWED_BUSINESS_TASK_IDS"]["text"]
+    if current == [registration] and allowed == expected_job["taskId"]:
+        return {"state": "already_registered", "write_performed": False, "registration": registration}
+    if current != [] or allowed != "":
+        raise RuntimeError("Another business registration is active")
+    if datetime.datetime.now(datetime.timezone.utc) >= closes:
+        raise RuntimeError("Registered start window has expired")
+    result = update_variables(bindings, {
+        "SCHEDULED_BUSINESS_ASSIGNMENTS": json.dumps([registration], separators=(",", ":")),
+        "ALLOWED_BUSINESS_TASK_IDS": expected_job["taskId"],
+    }, token, opener)
+    return {**result, "state": "verified_registered", "registration": registration}
+
+
 def main():
     token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
     if not token:
@@ -182,7 +218,10 @@ def main():
     opener = urllib.request.build_opener(NoRedirect)
     request_path = Path("operations/coordinator-staging.json")
     operation = json.loads(request_path.read_text()) if request_path.exists() else {"action": "inspect"}
-    if set(operation) != {"action"} or operation["action"] not in {"inspect", "cleanup_completed_commissioning", "inspect_reconciliation"}:
+    if operation.get("action") == "register_staging_text":
+        if set(operation) != {"action", "registration"}:
+            raise RuntimeError("Invalid staging text activation request")
+    elif set(operation) != {"action"} or operation["action"] not in {"inspect", "cleanup_completed_commissioning", "inspect_reconciliation"}:
         raise RuntimeError("Unsupported staging operation")
     report = {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -221,6 +260,10 @@ def main():
         report["cleanup"] = clean_completed_registration(settings, instance, token, opener)
     if operation["action"] == "inspect_reconciliation":
         report["reconciliation"] = inspect_reconciliation(token, opener)
+    if operation["action"] == "register_staging_text":
+        if not settings_evidence["success"]:
+            raise RuntimeError("Staging settings access is unverified")
+        report["activation"] = activate_staging_text(settings, operation["registration"], token, opener)
     print(json.dumps(report, indent=2, sort_keys=True))
     if not settings_evidence["success"] or not instance_evidence["success"]:
         raise SystemExit(1)
