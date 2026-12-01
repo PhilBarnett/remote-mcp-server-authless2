@@ -1,0 +1,29 @@
+name: Inspect staging coordinator
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - scripts/coordinator-staging-access.py
+      - .github/workflows/coordinator-staging-access.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blindmotion-coordinator-staging-operations
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect fixed staging settings and completed instance
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 scripts/coordinator-staging-access.py
