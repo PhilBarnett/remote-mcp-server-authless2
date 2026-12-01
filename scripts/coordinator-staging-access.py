@@ -59,8 +59,8 @@ def read(path, token, opener):
     return request_api(path, token, opener)
 
 
-def inspect_reconciliation(token, opener):
-    timeframe = {"from": 1796124000000, "to": 1796127600000}
+def inspect_reconciliation(token, opener, job_id=INSTANCE, timeframe=None):
+    timeframe = timeframe or {"from": 1796124000000, "to": 1796127600000}
     evidence, keys = request_api(
         "/workers/observability/telemetry/keys", token, opener, query={"timeframe": timeframe},
     )
@@ -107,7 +107,7 @@ def inspect_reconciliation(token, opener):
             for item in value:
                 collect(item)
         elif isinstance(value, dict):
-            if value.get("jobId") == INSTANCE:
+            if value.get("jobId") == job_id and isinstance(value.get("state"), str) and "dispatchReserved" in value:
                 observations.append({key: value.get(key) for key in [
                     "jobId", "digest", "state", "dispatchReserved", "dispatchReservedAt",
                     "checkedAt", "workflowStatus", "workerRuntime", "automaticRedispatch",
@@ -115,7 +115,7 @@ def inspect_reconciliation(token, opener):
             for item in value.values():
                 collect(item)
     collect(query)
-    result["observations"] = observations
+    result["observations"] = list({json.dumps(item, sort_keys=True): item for item in observations}.values())
     result["response_fields"] = sorted(query) if isinstance(query, dict) else []
     result["state"] = "verified" if any(o.get("state") == "verified" for o in observations) else "unconfirmed"
     return result
@@ -293,6 +293,12 @@ def main():
         if not settings_evidence["success"]:
             raise RuntimeError("Staging settings access is unverified")
         report["activation"] = activate_staging_text(settings, operation["registration"], token, opener)
+    if operation["action"] == "inspect_staging_text":
+        opens = datetime.datetime.fromisoformat(operation["registration"]["opensAt"].replace("Z", "+00:00"))
+        report["reconciliation"] = inspect_reconciliation(token, opener, observed_instance, {
+            "from": int(opens.timestamp() * 1000),
+            "to": int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000),
+        })
     if operation["action"] == "cleanup_staging_text":
         if not settings_evidence["success"] or not instance_evidence["success"]:
             raise RuntimeError("Staging job/settings access is unverified")
