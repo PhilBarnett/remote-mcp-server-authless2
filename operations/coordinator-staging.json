@@ -1,1 +1,1 @@
-{"action":"register_staging_text","registration":{"job":{"jobId":"bm-stage6-staging-text-01","kind":"staging-text","taskId":"14ym01uvyd5"},"opensAt":"2026-12-01T12:50:00.000Z","closesAt":"2026-12-01T14:00:00.000Z"}}
+{"action":"inspect_staging_text","registration":{"job":{"jobId":"bm-stage6-staging-text-01","kind":"staging-text","taskId":"14ym01uvyd5"},"opensAt":"2026-12-01T12:50:00.000Z","closesAt":"2026-12-01T14:00:00.000Z"}}
