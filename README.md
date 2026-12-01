@@ -774,3 +774,44 @@ unchanged. The existing Meta test suite also runs daily-budget boundary tests.
 ## iDempiere direct database audit
 
 The authenticated `read_idempiere_database` tool provides bounded, read-only production/scanning queries. It remains disabled until a dedicated database role, verified TLS connection and explicit tenant/organisation scope are configured. See [setup and verification](docs/idempiere-database-reader.md). It cannot execute arbitrary SQL or update ERP records.
+
+## Coordinator business reads
+
+The named `CoordinatorBusinessReads` entrypoint lets the staging coordinator fetch
+source evidence through a private Cloudflare service binding. Its `products(input)`
+and `orders(input)` methods reuse the MCP product/order readers and the existing
+site credentials. Each call accepts at most 100 records and validates its query.
+Orders use Sydney calendar boundaries and include the source payment timestamp,
+refund amounts and product quantities. Customer identifiers, addresses, attribution,
+line names and free-form metadata are excluded from this RPC projection.
+
+The public MCP `get_products` and `get_orders` calls retain their schemas and array
+responses. The private entrypoint supplies a versioned response with `state`,
+`checkedAt`, the effective query, records and pagination. Missing pagination headers
+produce null totals and null `hasMore`. The coordinator must reconcile all pages
+and prove completeness before claiming a full inventory or order-window result.
+Source errors return an owned blocked result with a recognised HTTP status where
+available. Provider response bodies are excluded. Redirects are refused.
+
+Proposed binding on `blindmotion-coordinator-staging` after deployment of this
+entrypoint to `remote-mcp-server-authless2` follows Cloudflare's named-entrypoint
+service binding format.
+
+```json
+{"services":[{"binding":"BLINDMOTION_READS","service":"remote-mcp-server-authless2","entrypoint":"CoordinatorBusinessReads"}]}
+```
+
+The receiving worker supplies the registered query. A stateless model receives
+only the compact evidence needed for its assignment. The durable coordinator owns
+retries, approvals, independent verification and ClickUp evidence. Source retrieval
+must be positively verified before business completion. Each real assignment needs
+its original task, acceptance checks, authority, owner and persisted run identity.
+
+Run `npm run test:mcp-auth` and `npm run type-check`. The authentication command
+also runs the native service-binding fixture, which checks both site
+credentials, pagination, Sydney dates, customer-data projection, malformed source
+responses, denied operations, redirects and owned source failures. Its upstream
+transports are simulated. Hosted binding access and the two Stage 6 business
+assignments require commissioning evidence.
+
+RPC reference https://developers.cloudflare.com/workers/runtime-apis/rpc/
