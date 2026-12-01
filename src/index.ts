@@ -11,7 +11,7 @@ import { purchaseDiagnosticSchema, purchaseDiagnosticRequest, purchaseDiagnostic
 import { canonicalItemReporting } from "./tools/ga4-item-reporting";
 import { isRollerOnlySampleOrder, isRollerPurchaseOrder, rollerPurchaseLineRevenue } from "./tools/roller-cohort";
 import { matchesSampleAttribution } from "./tools/sample-cohort-attribution";
-import { DurableObject, env } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint, env } from "cloudflare:workers";
 import { facebookPricingReplySchema, runFacebookPricingReply } from "./tools/facebook-pricing-reply";
 import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
@@ -219,7 +219,7 @@ function getAuthHeader() {
 	return `Basic ${auth}`;
 }
 
-async function wcFetch(path: string, params: Record<string, string | number | undefined> = {}) {
+async function wcFetch(path: string, params: Record<string, string | number | undefined> = {}, options: { redirect?: RequestInit["redirect"] } = {}) {
 	const workerEnv = env as unknown as Record<string, string>;
 	const url = new URL(`${workerEnv.WC_SITE}/wp-json/wc/v3/${path}`);
 
@@ -230,6 +230,7 @@ async function wcFetch(path: string, params: Record<string, string | number | un
 	}
 
 	const response = await fetch(url.toString(), {
+		...options,
 		headers: {
 			Authorization: getAuthHeader(),
 			Accept: "application/json",
@@ -4824,6 +4825,164 @@ function createStagingRollerMaintenance() {
 
 
 
+const productListSchema = z.object({
+	site: z.enum(["blindmotion", "equinox"]).default("blindmotion"),
+	search: z.string().optional(),
+	status: z.string().optional(),
+	category_id: z.number().int().optional(),
+	limit: z.number().int().min(1).max(100),
+});
+const orderListSchema = z.object({
+	start_date: z.string(),
+	end_date: z.string(),
+	status: z.string().optional(),
+	limit: z.number().int().min(1).max(100),
+});
+const coordinatorPage = z.number().int().min(1).max(10000).default(1);
+const coordinatorProductSchema = productListSchema.extend({
+	search: z.string().max(200).optional(),
+	status: z.enum(["publish", "draft", "pending", "private", "any"]).default("publish"),
+	category_id: z.number().int().positive().optional(),
+	page: coordinatorPage,
+}).strict();
+const coordinatorOrderSchema = orderListSchema.extend({
+	start_date: z.string().date(),
+	end_date: z.string().date(),
+	status: z.enum(["pending", "processing", "on-hold", "completed", "cancelled", "refunded", "failed", "any"]).default("any"),
+	page: coordinatorPage,
+}).strict().refine(input => input.start_date <= input.end_date, {
+	message: "start_date must be on or before end_date.",
+});
+
+function sourcePage(page: number, totalValue: string | null, pagesValue: string | null) {
+	const integer = (value: string | null) =>
+		value !== null && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+	const total = integer(totalValue);
+	const totalPages = integer(pagesValue);
+	return { page, total, totalPages, hasMore: totalPages === null ? null : page < totalPages };
+}
+
+function assertCoordinatorWooOrigin() {
+	const configured = new URL(String((env as unknown as Record<string, string>).WC_SITE));
+	if (configured.href !== "https://online.blindmotion.com.au/" || configured.username || configured.password) {
+		throw new Error("Coordinator WooCommerce source identity mismatch.");
+	}
+}
+
+async function readProductPage(input: z.infer<typeof productListSchema> & { page?: number }, privateRead = false) {
+	const query = {
+		search: input.search, status: input.status, category: input.category_id,
+		per_page: input.limit, page: input.page, orderby: "title", order: "asc",
+	};
+	let products: any[], total: string | null, pages: string | null;
+	if (input.site === "equinox") {
+		const result = await equinoxRequest("/wc/v3/products", "GET", Object.fromEntries(
+			Object.entries(query).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)]),
+		));
+		products = result.data;
+		total = result.total;
+		pages = result.total_pages;
+	} else {
+		const response = await wcFetch("products", query, privateRead ? { redirect: "manual" } : {});
+		products = await response.json<any[]>();
+		total = response.headers.get("X-WP-Total");
+		pages = response.headers.get("X-WP-TotalPages");
+	}
+	if (!Array.isArray(products)) throw new Error("Invalid product source response.");
+	return {
+		records: products.map(product => ({
+			id: product.id, name: product.name, slug: product.slug, sku: product.sku,
+			status: product.status, type: product.type, price: product.price,
+			regular_price: product.regular_price, sale_price: product.sale_price,
+			on_sale: product.on_sale, stock_status: product.stock_status,
+			categories: product.categories?.map((category: any) => ({
+				id: category.id, name: category.name, slug: category.slug,
+			})),
+		})),
+		pagination: sourcePage(input.page ?? 1, total, pages),
+	};
+}
+
+async function readOrderPage(input: z.infer<typeof orderListSchema> & { page?: number }, privateRead = false) {
+	const response = await wcFetch("orders", {
+		...sydneyOrderRange(input.start_date, input.end_date),
+		status: input.status, per_page: input.limit, page: input.page, orderby: "date", order: "desc",
+	}, privateRead ? { redirect: "manual" } : {});
+	const records = await response.json<any[]>();
+	if (!Array.isArray(records)) throw new Error("Invalid order source response.");
+	return { records, pagination: sourcePage(
+		input.page ?? 1, response.headers.get("X-WP-Total"), response.headers.get("X-WP-TotalPages"),
+	) };
+}
+
+function coordinatorReadFailure(error: unknown) {
+	// Upstream bodies can include customer data. Preserve only recognised HTTP status.
+	const message = error instanceof Error ? error.message : "";
+	const status = /^(?:WooCommerce request failed: (\d{3})\b|Equinox REST request failed \(HTTP (\d{3}),)/.exec(message);
+	return {
+		schema: 1, state: "blocked", owner: "ChatGPT Work",
+		condition: status ? "source_http_" + (status[1] ?? status[2]) : "source_unavailable",
+	};
+}
+
+const sourceMoney = z.string().regex(/^-?\d+(?:\.\d+)?$/);
+const coordinatorProductRecord = z.object({
+	id: z.number().int().positive(), name: z.string(),
+	slug: z.string().optional(), sku: z.string().optional(),
+	status: z.string().min(1), type: z.string().optional(),
+	price: sourceMoney.or(z.literal("")), regular_price: sourceMoney.or(z.literal("")).optional(),
+	sale_price: sourceMoney.or(z.literal("")).optional(), on_sale: z.boolean().optional(),
+	stock_status: z.string().optional(),
+	categories: z.array(z.object({ id: z.number().int().positive(), name: z.string(), slug: z.string() })).optional(),
+});
+const coordinatorOrderRecord = z.object({
+	id: z.number().int().positive(), date_created_utc: z.iso.datetime(),
+	date_paid_gmt: z.string().regex(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z?$/).nullable(),
+	status: z.string().min(1), currency: z.string().regex(/^[A-Z]{3}$/),
+	total: sourceMoney, discount_total: sourceMoney, shipping_total: sourceMoney,
+	refunds: z.array(z.object({ total: sourceMoney })),
+	line_items: z.array(z.object({
+		product_id: z.number().int().nonnegative(), variation_id: z.number().int().nonnegative(),
+		quantity: z.number().nonnegative(), subtotal: sourceMoney, total: sourceMoney,
+	})),
+});
+
+// A named service binding exposes these two read operations.
+export class CoordinatorBusinessReads extends WorkerEntrypoint {
+	async products(input: unknown) {
+		const query = coordinatorProductSchema.parse(input);
+		try {
+			if (query.site === "blindmotion") assertCoordinatorWooOrigin();
+			const result = await readProductPage(query, true);
+			const records = z.array(coordinatorProductRecord).parse(result.records);
+			return { schema: 1, state: "read", source: "woocommerce_products",
+				site: query.site, checkedAt: new Date().toISOString(), query, records, pagination: result.pagination };
+		} catch (error) { return coordinatorReadFailure(error); }
+	}
+
+	async orders(input: unknown) {
+		const query = coordinatorOrderSchema.parse(input);
+		try {
+			assertCoordinatorWooOrigin();
+			const result = await readOrderPage(query, true);
+			const records = z.array(coordinatorOrderRecord).parse(result.records.map(order => ({
+				id: order.id, date_created_utc: orderUtcTimestamp(order),
+				date_paid_gmt: order.date_paid_gmt ?? null,
+				status: order.status, currency: order.currency, total: order.total,
+				discount_total: order.discount_total, shipping_total: order.shipping_total,
+				refunds: order.refunds?.map((refund: any) => ({ total: refund.total })),
+				line_items: order.line_items?.map((item: any) => ({
+					product_id: item.product_id, variation_id: item.variation_id,
+					quantity: item.quantity, subtotal: item.subtotal, total: item.total,
+				})),
+			})));
+			return { schema: 1, state: "read", source: "woocommerce_orders",
+				site: "blindmotion", timeZone: BLINDMOTION_BUSINESS_TIME_ZONE,
+				checkedAt: new Date().toISOString(), query, records, pagination: result.pagination };
+		} catch (error) { return coordinatorReadFailure(error); }
+	}
+}
+
 function createServer() {
 	const server = new McpServer({
 		name: "Blindmotion WooCommerce",
@@ -5773,35 +5932,17 @@ function createServer() {
 		},
 	);
 
-	
+
 	server.registerTool(
 		"get_orders",
 		{
 			description:
 				"Query Blindmotion WooCommerce orders by date range and optional status. Returns order and line-item data without customer PII.",
-			inputSchema: z.object({
-				start_date: z.string(),
-				end_date: z.string(),
-				status: z.string().optional(),
-				limit: z.number().int().min(1).max(100),
-			}),
+			inputSchema: orderListSchema,
 		},
-		async ({ start_date, end_date, status, limit }) => {
-			try {
-				const response = await wcFetch("orders", {
-					...sydneyOrderRange(start_date, end_date),
-					status,
-					per_page: limit,
-					orderby: "date",
-					order: "desc",
-				});
-
-				const orders = await response.json<any[]>();
-
-				return toolResult(orders.map(safeOrder));
-			} catch (error) {
-				return toolError(error);
-			}
+		async input => {
+			try { return toolResult((await readOrderPage(input)).records.map(safeOrder)); }
+			catch (error) { return toolError(error); }
 		},
 	);
 
@@ -5814,44 +5955,11 @@ function createServer() {
 		{
 			description:
 				"Return WooCommerce products for an explicit site target: blindmotion (default for compatibility) or equinox. Includes product ID, SKU, price, status and categories. Other Blindmotion-specific tools do not switch sites.",
-			inputSchema: z.object({
-				site: z.enum(["blindmotion", "equinox"]).default("blindmotion"),
-				search: z.string().optional(),
-				status: z.string().optional(),
-				category_id: z.number().int().optional(),
-				limit: z.number().int().min(1).max(100),
-			}),
+			inputSchema: productListSchema,
 		},
-		async ({ site, search, status, category_id, limit }) => {
-			try {
-				const query = { search, status, category: category_id, per_page: limit, orderby: "title", order: "asc" };
-				const products: any[] = site === "equinox"
-					? (await equinoxRequest("/wc/v3/products", "GET", Object.fromEntries(Object.entries(query).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)])))).data
-					: await (await wcFetch("products", query)).json<any[]>();
-
-				const safeProducts = products.map((product) => ({
-					id: product.id,
-					name: product.name,
-					slug: product.slug,
-					sku: product.sku,
-					status: product.status,
-					type: product.type,
-					price: product.price,
-					regular_price: product.regular_price,
-					sale_price: product.sale_price,
-					on_sale: product.on_sale,
-					stock_status: product.stock_status,
-					categories: product.categories?.map((category: any) => ({
-						id: category.id,
-						name: category.name,
-						slug: category.slug,
-					})),
-				}));
-
-				return toolResult(safeProducts);
-			} catch (error) {
-				return toolError(error);
-			}
+		async input => {
+			try { return toolResult((await readProductPage(input)).records); }
+			catch (error) { return toolError(error); }
 		},
 	);
 

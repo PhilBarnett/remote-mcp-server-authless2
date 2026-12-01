@@ -50,6 +50,15 @@ const runtimeOptions = {
 		let body;
 		if (url.pathname === "/wp-json/") body = { url: url.origin, namespaces: ["wp/v2", "wc/v3"], routes: { "/wc/v3/products": { endpoints: [{ methods: ["GET", "POST"] }] } } };
 		else if (url.pathname === "/wp-json/wp/v2/users/me") body = { id: 17, capabilities: { manage_woocommerce: true } };
+		else if (url.pathname === "/wp-json/wc/v3/orders") {
+			assert.equal(url.searchParams.get("after"), "2026-11-30T13:00:00.000Z");
+			assert.equal(url.searchParams.get("before"), "2026-12-01T12:59:59.000Z");
+			assert.equal(url.searchParams.get("status"), "processing");
+			assert.equal(url.searchParams.has("page"), false);
+			body = [{ id: 123, customer_id: 7, status: "processing", total: "199.00",
+				date_created_gmt: "2026-12-01T00:15:00", billing: { email: "private@example.test" },
+				line_items: [{ product_id: 1298, name: "Curtain", quantity: 1, total: "199.00" }] }];
+		}
 		else { assert.equal(url.pathname, "/wp-json/wc/v3/products"); body = [{ id: equinox ? 22 : 11, name: equinox ? "Equinox test product" : "Blindmotion test product" }]; }
 		return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
 	},
@@ -166,6 +175,16 @@ try {
 		assert.ok(text.includes(expected), text);
 	}
 	const redirectTest = await rpc(token.access_token, "tools/call", { name: "get_products", arguments: { site: "equinox", limit: 1, search: "test-redirect" } });
+	const orderRead = decode(await (await rpc(token.access_token, "tools/call", {
+		name: "get_orders", arguments: { start_date: "2026-12-01", end_date: "2026-12-01", status: "processing", limit: 1 },
+	})).text()).result;
+	const orders = JSON.parse(orderRead.content[0].text);
+	assert.ok(Array.isArray(orders));
+	assert.equal(orders[0].id, 123);
+	assert.equal(orders[0].customer_id, 7);
+	assert.equal(orders[0].date_created_utc, "2026-12-01T00:15:00Z");
+	assert.equal(orders[0].line_items[0].name, "Curtain");
+	assert.ok(!JSON.stringify(orders).includes("private@example.test"));
 	assert.ok((await redirectTest.text()).includes("Redirects are refused"));
 	const discovered = await rpc(token.access_token, "tools/call", { name: "manage_equinox", arguments: { site: "equinox", action: "discover" } });
 	assert.ok((await discovered.text()).includes("authenticated_user_id"));
