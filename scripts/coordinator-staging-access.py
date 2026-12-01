@@ -2,6 +2,7 @@
 import datetime
 import json
 import os
+from pathlib import Path
 import urllib.error
 import urllib.request
 
@@ -23,10 +24,18 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def read(path, token, opener):
+def request_api(path, token, opener, settings=None):
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+    data = None
+    if settings is not None:
+        boundary = "blindmotion-staging-settings"
+        data = ("--" + boundary + '\r\nContent-Disposition: form-data; name="settings"\r\n'
+                'Content-Type: application/json\r\n\r\n' + json.dumps(settings) +
+                "\r\n--" + boundary + "--\r\n").encode()
+        headers["Content-Type"] = "multipart/form-data; boundary=" + boundary
     request = urllib.request.Request(
         "https://api.cloudflare.com/client/v4/accounts/" + ACCOUNT + path,
-        headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
+        headers=headers, data=data, method="PATCH" if settings is not None else "GET",
     )
     try:
         response = opener.open(request, timeout=30)
@@ -43,6 +52,62 @@ def read(path, token, opener):
         return evidence, payload.get("result")
 
 
+def read(path, token, opener):
+    return request_api(path, token, opener)
+
+
+def clean_completed_registration(settings, instance, token, opener):
+    if not isinstance(instance, dict) or instance.get("status") != "complete":
+        raise RuntimeError("Commissioning Workflow completion is unverified")
+    output = instance.get("output", {})
+    if output.get("jobId") != INSTANCE or output.get("state") != "verified":
+        raise RuntimeError("Commissioning Workflow result does not match verified job")
+    bindings = settings["bindings"]
+    by_name = {b["name"]: b for b in bindings}
+    if len(by_name) != len(bindings):
+        raise RuntimeError("Duplicate binding names prevent settings cleanup")
+    registry = by_name["SCHEDULED_BUSINESS_ASSIGNMENTS"]
+    allowlist = by_name["ALLOWED_BUSINESS_TASK_IDS"]
+    if registry["type"] != "plain_text" or allowlist["type"] != "plain_text":
+        raise RuntimeError("Commissioning variable types changed")
+    assignments = json.loads(registry["text"])
+    expected = [{
+        "job": {"jobId": INSTANCE, "kind": "business-source", "taskId": "14ym01uz1g4",
+                "method": "products", "query": {"site": "blindmotion", "status": "publish",
+                "search": "Fabric Sample", "limit": 1}, "maxPages": 5},
+        "opensAt": "2026-12-01T11:10:00.000Z", "closesAt": "2026-12-01T11:45:00.000Z",
+    }]
+    if assignments == [] and allowlist["text"] == "":
+        return {"state": "already_clean", "write_performed": False}
+    if assignments != expected or allowlist["text"] != "14ym01uz1g4":
+        raise RuntimeError("Current registration differs from completed commissioning job")
+    replacements = {"SCHEDULED_BUSINESS_ASSIGNMENTS": "[]", "ALLOWED_BUSINESS_TASK_IDS": ""}
+    next_bindings = [
+        {"name": b["name"], "type": "plain_text", "text": replacements[b["name"]]}
+        if b["name"] in replacements else {"name": b["name"], "type": "inherit"}
+        for b in bindings
+    ]
+    evidence, _ = request_api(
+        "/workers/scripts/" + WORKER + "/settings", token, opener, {"bindings": next_bindings},
+    )
+    # Always reconcile the stored settings after the write. A subsequent run checks
+    # the clean state before considering another write.
+    read_evidence, after = read("/workers/scripts/" + WORKER + "/settings", token, opener)
+    if not read_evidence["success"] or not isinstance(after, dict):
+        raise RuntimeError("Settings write readback is unavailable; inspect before retry")
+    after_bindings = {b["name"]: b for b in after["bindings"]}
+    if set(after_bindings) != set(by_name):
+        raise RuntimeError("Settings readback binding inventory differs")
+    for name, before in by_name.items():
+        expected_binding = dict(before)
+        if name in replacements:
+            expected_binding["text"] = replacements[name]
+        if after_bindings[name] != expected_binding:
+            raise RuntimeError("Settings readback differs for binding " + name)
+    return {"state": "verified_clean", "write_performed": True,
+            "write": evidence, "readback": read_evidence}
+
+
 def main():
     token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
     if not token:
@@ -50,6 +115,10 @@ def main():
     if os.environ.get("CLOUDFLARE_ACCOUNT_ID") != ACCOUNT:
         raise RuntimeError("Existing Cloudflare account does not match staging account")
     opener = urllib.request.build_opener(NoRedirect)
+    request_path = Path("operations/coordinator-staging.json")
+    operation = json.loads(request_path.read_text()) if request_path.exists() else {"action": "inspect"}
+    if set(operation) != {"action"} or operation["action"] not in {"inspect", "cleanup_completed_commissioning"}:
+        raise RuntimeError("Unsupported staging operation")
     report = {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "worker": WORKER,
@@ -81,6 +150,10 @@ def main():
             report["instance"]["result"] = {
                 key: output.get(key) for key in ["jobId", "state", "runtime", "modelCalls", "sourceDigest"]
             }
+    if operation["action"] == "cleanup_completed_commissioning":
+        if not settings_evidence["success"] or not instance_evidence["success"]:
+            raise RuntimeError("Staging access is unverified; cleanup cannot proceed")
+        report["cleanup"] = clean_completed_registration(settings, instance, token, opener)
     print(json.dumps(report, indent=2, sort_keys=True))
     if not settings_evidence["success"] or not instance_evidence["success"]:
         raise SystemExit(1)
