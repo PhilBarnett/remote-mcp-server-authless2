@@ -209,6 +209,26 @@ def activate_staging_text(settings, registration, token, opener):
     return {**result, "state": "verified_registered", "registration": registration}
 
 
+def cleanup_staging_text(settings, instance, registration, token, opener):
+    output = instance.get("output", {}) if isinstance(instance, dict) else {}
+    evidence = output.get("evidence", {})
+    if not isinstance(instance, dict) or instance.get("status") != "complete" or output.get("jobId") != "bm-stage6-staging-text-01" or \
+            output.get("state") != "verified" or output.get("taskId") != "14ym01uvyd5" or \
+            evidence.get("restored") is not True or not evidence.get("originalSha256") or \
+            evidence.get("originalSha256") != evidence.get("restoredSha256"):
+        raise RuntimeError("Verified original-content restoration is required before cleanup")
+    bindings = settings["bindings"]
+    by_name = {b["name"]: b for b in bindings}
+    current = json.loads(by_name["SCHEDULED_BUSINESS_ASSIGNMENTS"]["text"])
+    allowed = by_name["ALLOWED_BUSINESS_TASK_IDS"]["text"]
+    if current == [] and allowed == "":
+        return {"state": "already_clean", "write_performed": False}
+    if current != [registration] or allowed != "14ym01uvyd5":
+        raise RuntimeError("Current business registration differs from the completed job")
+    return update_variables(bindings, {"SCHEDULED_BUSINESS_ASSIGNMENTS": "[]",
+                                     "ALLOWED_BUSINESS_TASK_IDS": ""}, token, opener)
+
+
 def main():
     token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
     if not token:
@@ -218,9 +238,13 @@ def main():
     opener = urllib.request.build_opener(NoRedirect)
     request_path = Path("operations/coordinator-staging.json")
     operation = json.loads(request_path.read_text()) if request_path.exists() else {"action": "inspect"}
-    if operation.get("action") == "register_staging_text":
+    staging_actions = {"register_staging_text", "inspect_staging_text", "cleanup_staging_text"}
+    if operation.get("action") in staging_actions:
         if set(operation) != {"action", "registration"}:
             raise RuntimeError("Invalid staging text activation request")
+        if operation["registration"].get("job") != {
+                "jobId": "bm-stage6-staging-text-01", "kind": "staging-text", "taskId": "14ym01uvyd5"}:
+            raise RuntimeError("Unexpected registered staging text assignment")
     elif set(operation) != {"action"} or operation["action"] not in {"inspect", "cleanup_completed_commissioning", "inspect_reconciliation"}:
         raise RuntimeError("Unsupported staging operation")
     report = {
@@ -241,8 +265,10 @@ def main():
             b["name"]: b.get("text") for b in bindings
             if b.get("type") == "plain_text" and b.get("name") in VISIBLE_VARS
         }
+    observed_instance = operation["registration"]["job"]["jobId"] if operation["action"] in staging_actions else INSTANCE
+    report["instance_id"] = observed_instance
     instance_evidence, instance = read(
-        "/workflows/" + WORKFLOW + "/instances/" + INSTANCE, token, opener,
+        "/workflows/" + WORKFLOW + "/instances/" + observed_instance, token, opener,
     )
     report["workflow_access"] = instance_evidence
     if instance_evidence["success"] and isinstance(instance, dict):
@@ -254,6 +280,9 @@ def main():
             report["instance"]["result"] = {
                 key: output.get(key) for key in ["jobId", "state", "runtime", "modelCalls", "sourceDigest"]
             }
+            if output.get("kind") == "staging-text":
+                report["instance"]["result"]["evidence"] = output.get("evidence")
+                report["instance"]["result"]["projection"] = output.get("projection")
     if operation["action"] == "cleanup_completed_commissioning":
         if not settings_evidence["success"] or not instance_evidence["success"]:
             raise RuntimeError("Staging access is unverified; cleanup cannot proceed")
@@ -264,8 +293,13 @@ def main():
         if not settings_evidence["success"]:
             raise RuntimeError("Staging settings access is unverified")
         report["activation"] = activate_staging_text(settings, operation["registration"], token, opener)
+    if operation["action"] == "cleanup_staging_text":
+        if not settings_evidence["success"] or not instance_evidence["success"]:
+            raise RuntimeError("Staging job/settings access is unverified")
+        report["cleanup"] = cleanup_staging_text(settings, instance, operation["registration"], token, opener)
     print(json.dumps(report, indent=2, sort_keys=True))
-    if not settings_evidence["success"] or not instance_evidence["success"]:
+    expected_pending = operation["action"] == "register_staging_text" and instance_evidence["http_status"] == 404
+    if not settings_evidence["success"] or (not instance_evidence["success"] and not expected_pending):
         raise SystemExit(1)
 
 
