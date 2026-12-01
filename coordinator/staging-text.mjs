@@ -36,7 +36,13 @@ export async function runStagingText(payload, instanceId, env, step, ledger) {
     throw new Error("Staging text worker dependency is unavailable");
   }
   const digest = await observationKey(job);
-  if (intakeDigest !== undefined && intakeDigest !== digest) throw new Error("Staging intake digest mismatch");
+  if (intakeDigest !== digest) throw new Error("Staging intake digest mismatch");
+  const registrations = JSON.parse(env.SCHEDULED_BUSINESS_ASSIGNMENTS || "[]");
+  if (!Array.isArray(registrations)) throw new Error("Invalid business assignment registry");
+  const matching = registrations.filter(entry => entry?.job?.jobId === job.jobId);
+  if (matching.length !== 1 || await observationKey(matching[0].job) !== digest) {
+    throw new Error("Staging business assignment is not registered");
+  }
   const source = env.BLINDMOTION_STAGING_TEXT;
   const before = await step.do("pin-staging-test-target", retry, async () => validateTarget(await source.ensureTarget()));
   const marker = "<p>Staging coordinator acceptance " + job.jobId + ".</p>";
