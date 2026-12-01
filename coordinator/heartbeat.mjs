@@ -88,7 +88,7 @@ async function reportFor(scheduled,env,fetcher,now){
       else if(!Array.isArray((await response.json()).comments))condition='source_probe_unconfirmed';
     }catch{condition='source_probe_unconfirmed';}
   }
-  return {schema:1,runtime:'cloudflare_workers_cron',worker:'blindmotion-coordinator-staging',version:'0.9.0',scheduledAt:new Date(scheduled).toISOString(),checkedAt:new Date(now).toISOString(),status:condition==='ok'?'ready':'degraded',condition,sourceTask:heartbeatSource,recoveryPolicy:env.RECEIPT_RECOVERY_POLICY==='operator-event'?'operator-event':'disabled',probe:'coordinator_and_clickup_only'};
+  return {schema:1,runtime:'cloudflare_workers_cron',worker:'blindmotion-coordinator-staging',version:'0.9.1',scheduledAt:new Date(scheduled).toISOString(),checkedAt:new Date(now).toISOString(),status:condition==='ok'?'ready':'degraded',condition,sourceTask:heartbeatSource,recoveryPolicy:env.RECEIPT_RECOVERY_POLICY==='operator-event'?'operator-event':'disabled',probe:'coordinator_and_clickup_only'};
 }
 
 // Called serially by the dedicated health Durable Object. Initial POSTs have a
