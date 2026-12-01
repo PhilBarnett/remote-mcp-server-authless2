@@ -24,7 +24,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def request_api(path, token, opener, settings=None):
+def request_api(path, token, opener, settings=None, query=None):
     headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
     data = None
     if settings is not None:
@@ -33,9 +33,12 @@ def request_api(path, token, opener, settings=None):
                 'Content-Type: application/json\r\n\r\n' + json.dumps(settings) +
                 "\r\n--" + boundary + "--\r\n").encode()
         headers["Content-Type"] = "multipart/form-data; boundary=" + boundary
+    if query is not None:
+        data = json.dumps(query).encode()
+        headers["Content-Type"] = "application/json"
     request = urllib.request.Request(
         "https://api.cloudflare.com/client/v4/accounts/" + ACCOUNT + path,
-        headers=headers, data=data, method="PATCH" if settings is not None else "GET",
+        headers=headers, data=data, method="POST" if query is not None else "PATCH" if settings is not None else "GET",
     )
     try:
         response = opener.open(request, timeout=30)
@@ -54,6 +57,68 @@ def request_api(path, token, opener, settings=None):
 
 def read(path, token, opener):
     return request_api(path, token, opener)
+
+
+def inspect_reconciliation(token, opener):
+    timeframe = {"from": 1796124000000, "to": 1796127600000}
+    evidence, keys = request_api(
+        "/workers/observability/telemetry/keys", token, opener, query={"timeframe": timeframe},
+    )
+    result = {"keys_access": evidence, "timeframe": timeframe}
+    if not evidence["success"]:
+        return result
+    key_names = set()
+    def discover(value):
+        if isinstance(value, list):
+            for item in value:
+                discover(item)
+        elif isinstance(value, dict):
+            for field in ("key", "name"):
+                if isinstance(value.get(field), str):
+                    key_names.add(value[field])
+            for item in value.values():
+                if isinstance(item, (list, dict)):
+                    discover(item)
+    discover(keys)
+    service_key = next((k for k in ["$workers.scriptName", "$metadata.service"] if k in key_names), None)
+    if service_key is None:
+        result["state"] = "service_filter_unavailable"
+        result["available_key_names"] = sorted(key_names)
+        return result
+    evidence, query = request_api(
+        "/workers/observability/telemetry/query", token, opener, query={
+            "queryId": "bm-stage5-business-reconciliation", "timeframe": timeframe,
+            "view": "events", "limit": 200, "dry": True,
+            "parameters": {"filters": [{"key": service_key, "operation": "eq",
+                                        "type": "string", "value": WORKER}]},
+        },
+    )
+    result["query_access"] = evidence
+    if not evidence["success"]:
+        return result
+    observations = []
+    def collect(value):
+        if isinstance(value, str) and value.startswith(("{", "[")):
+            try:
+                collect(json.loads(value))
+            except json.JSONDecodeError:
+                pass
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+        elif isinstance(value, dict):
+            if value.get("jobId") == INSTANCE:
+                observations.append({key: value.get(key) for key in [
+                    "jobId", "digest", "state", "dispatchReserved", "dispatchReservedAt",
+                    "checkedAt", "workflowStatus", "workerRuntime", "automaticRedispatch",
+                ]})
+            for item in value.values():
+                collect(item)
+    collect(query)
+    result["observations"] = observations
+    result["response_fields"] = sorted(query) if isinstance(query, dict) else []
+    result["state"] = "verified" if any(o.get("state") == "verified" for o in observations) else "unconfirmed"
+    return result
 
 
 def clean_completed_registration(settings, instance, token, opener):
@@ -117,7 +182,7 @@ def main():
     opener = urllib.request.build_opener(NoRedirect)
     request_path = Path("operations/coordinator-staging.json")
     operation = json.loads(request_path.read_text()) if request_path.exists() else {"action": "inspect"}
-    if set(operation) != {"action"} or operation["action"] not in {"inspect", "cleanup_completed_commissioning"}:
+    if set(operation) != {"action"} or operation["action"] not in {"inspect", "cleanup_completed_commissioning", "inspect_reconciliation"}:
         raise RuntimeError("Unsupported staging operation")
     report = {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -154,6 +219,8 @@ def main():
         if not settings_evidence["success"] or not instance_evidence["success"]:
             raise RuntimeError("Staging access is unverified; cleanup cannot proceed")
         report["cleanup"] = clean_completed_registration(settings, instance, token, opener)
+    if operation["action"] == "inspect_reconciliation":
+        report["reconciliation"] = inspect_reconciliation(token, opener)
     print(json.dumps(report, indent=2, sort_keys=True))
     if not settings_evidence["success"] or not instance_evidence["success"]:
         raise SystemExit(1)
