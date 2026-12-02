@@ -21,12 +21,12 @@ export async function runCurtainReadiness(payload, instanceId, env, step, ledger
   const { intakeDigest, ...job } = payload;
   validateCurtainReadiness(job, instanceId, env);
   if (await observationKey(job) !== intakeDigest) throw new Error("Curtain readiness intake identity mismatch");
-  if (!env.CLICKUP_READ_TOKEN || !env.CLICKUP_PROJECTION_TOKEN || !env.GITHUB_READ_TOKEN) {
+  if (!env.CLICKUP_READ_TOKEN || !env.CLICKUP_PROJECTION_TOKEN) {
     throw new Error("Curtain readiness source or projection authorization missing");
   }
   const pr = await step.do("read-curtain-pull-request", retry, async () => {
     const response = await fetcher("https://api.github.com/repos/" + repo + "/pulls/29", {
-      headers: { Authorization: "Bearer " + env.GITHUB_READ_TOKEN, Accept: "application/vnd.github+json",
+      headers: { Accept: "application/vnd.github+json",
         "User-Agent": "blindmotion-staging-coordinator" },
       redirect: "manual",
     });
