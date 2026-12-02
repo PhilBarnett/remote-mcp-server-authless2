@@ -126,9 +126,11 @@ export async function dispatchRegisteredAssignments(scheduledTime, env, ledger, 
       outcomes.push(stored);
       continue;
     }
-    const registeredAi = job.kind !== "business-source" && registeredAiAssignment(job, env);
+    const registeredAi = !["business-source", "curtain-readiness"].includes(job.kind) && registeredAiAssignment(job, env);
     let workerReady = Boolean(env.WORKSPACE_AGENT_TRIGGER_ID || env.PR_WORKER);
-    if (job.kind === "staging-text") {
+    if (job.kind === "curtain-readiness") {
+      workerReady = Boolean(env.CLICKUP_SOURCE_TOKEN && env.CLICKUP_PROJECTION_TOKEN && env.GITHUB_READ_TOKEN);
+    } else if (job.kind === "staging-text") {
       workerReady = typeof env.BLINDMOTION_STAGING_TEXT?.ensureTarget === "function";
     } else if (job.kind === "business-source") {
       workerReady = typeof env.BLINDMOTION_READS?.[job.method] === "function";
