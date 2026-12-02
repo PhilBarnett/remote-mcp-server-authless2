@@ -1,3 +1,4 @@
+import { readCurtainGithubPullRequest } from "./tools/curtain-github-read";
 import { stagingMediaDiagnostics, stagingMediaMatches } from "./tools/staging-media-matches";
 import { googleExactBudgetSchema, prepareExactBudget, verifyExactBudget } from "./tools/google-budget-controls";
 import { idempiereDbSchema, readIdempiereDb, type DbEnv } from "./tools/idempiere-db";
@@ -4949,6 +4950,11 @@ const coordinatorOrderRecord = z.object({
 
 // A named service binding exposes these two read operations.
 export class CoordinatorBusinessReads extends WorkerEntrypoint {
+	async curtainPullRequest() {
+		const { installationId } = getGithubAppConfig();
+		return readCurtainGithubPullRequest(createGithubAppJwt, installationId);
+	}
+
 	async products(input: unknown) {
 		const query = coordinatorProductSchema.parse(input);
 		try {
@@ -5123,6 +5129,7 @@ function createServer() {
 					default_branch: repository.data.default_branch,
 					main_sha: main.sha,
 					installation_token_exposed: false,
+					curtain_readiness_source: await readCurtainGithubPullRequest(createGithubAppJwt, getGithubAppConfig().installationId),
 					write_boundary: {
 						allowed_files: [...GITHUB_PATCHABLE_FILES],
 						draft_pull_requests_only: true,
