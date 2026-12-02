@@ -129,7 +129,7 @@ export async function dispatchRegisteredAssignments(scheduledTime, env, ledger, 
     const registeredAi = !["business-source", "curtain-readiness"].includes(job.kind) && registeredAiAssignment(job, env);
     let workerReady = Boolean(env.WORKSPACE_AGENT_TRIGGER_ID || env.PR_WORKER);
     if (job.kind === "curtain-readiness") {
-      workerReady = Boolean(env.CLICKUP_READ_TOKEN && env.CLICKUP_PROJECTION_TOKEN && env.GITHUB_READ_TOKEN);
+      workerReady = Boolean(env.CLICKUP_READ_TOKEN && env.CLICKUP_PROJECTION_TOKEN);
     } else if (job.kind === "staging-text") {
       workerReady = typeof env.BLINDMOTION_STAGING_TEXT?.ensureTarget === "function";
     } else if (job.kind === "business-source") {
