@@ -290,7 +290,7 @@ def main():
     report["workflow_access"] = instance_evidence
     if instance_evidence["success"] and isinstance(instance, dict):
         report["instance"] = {
-            key: instance.get(key) for key in ["id", "status", "start", "end", "version_id"]
+            key: instance.get(key) for key in ["id", "status", "start", "end", "version_id", "error"]
         }
         output = instance.get("output")
         if isinstance(output, dict):
