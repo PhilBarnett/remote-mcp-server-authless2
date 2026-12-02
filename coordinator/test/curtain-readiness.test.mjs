@@ -10,7 +10,7 @@ const env = { ALLOWED_BUSINESS_TASK_IDS: taskId, CLICKUP_READ_TOKEN: "read",
   CLICKUP_PROJECTION_TOKEN: "write" };
 const step = { do: (_name, _options, run) => run() };
 const pr = { html_url: "https://github.com/PhilBarnett/BmIdempiere/pull/29", number: 29,
-  draft: true, state: "open", head: { sha: "a".repeat(40) } };
+  draft: true, merged: false, state: "open", head: { sha: "a".repeat(40) } };
 
 async function fixture(source = [], github = pr, limited = false) {
   const payload = { ...job, intakeDigest: await observationKey(job) };
@@ -32,23 +32,21 @@ async function fixture(source = [], github = pr, limited = false) {
     reserved = true;
     return true;
   } };
+  const sourceEnv = { ...env, BLINDMOTION_READS: { async curtainPullRequest() {
+    sourceReads++;
+    return { authentication: "github_app_installation", repositoryId: 237606487, checkedAt: new Date().toISOString(),
+      status: limited && sourceReads === 1 ? 403 : 200,
+      headers: limited && sourceReads === 1 ? { "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 60) } : {}, record: github };
+  } } };
   const fetcher = async (url, options) => {
-    if (url.startsWith("https://api.github.com/")) {
-      assert.equal(options.headers.Authorization, undefined);
-      sourceReads++;
-      if (limited && sourceReads === 1) {
-        return new Response("", { status: 403, headers: { "x-ratelimit-remaining": "0",
-          "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 60) } });
-      }
-      return Response.json(github);
-    }
     assert.equal(url, "https://api.clickup.com/api/v2/task/" + taskId + "/comment");
     if (options.method !== "POST") return Response.json({ comments });
     posts++;
     comments.unshift({ id: "99", date: "1796150000000", comment_text: JSON.parse(options.body).comment_text });
     return Response.json({ id: "99" });
   };
-  return { run: (overrides = {}) => runCurtainReadiness({ ...payload, ...overrides }, job.jobId, env, workflowStep, ledger, fetcher),
+  return { run: (overrides = {}) => runCurtainReadiness({ ...payload, ...overrides }, job.jobId, sourceEnv, workflowStep, ledger, fetcher),
     get posts() { return posts; }, get sourceReads() { return sourceReads; }, pauses, ledger, comments };
 }
 
@@ -96,3 +94,4 @@ test("rate-limited GitHub read waits durably before the successful read", async 
   assert.equal(f.pauses[0].name, "curtain-github-rate-limit-reset");
   assert.equal(f.posts, 1);
 });
+

@@ -66,6 +66,9 @@ jobs:
       - name: Test guarded Vimeo upload
         run: npm run test:vimeo
 
+      - name: Test authenticated curtain GitHub read
+        run: node --experimental-strip-types --test scripts/test-curtain-github-read.mjs
+
       - name: Enforce MCP tool ceiling
         run: npm run audit:mcp-tools -- --max 103
 
@@ -75,4 +78,5 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: deploy
+
 

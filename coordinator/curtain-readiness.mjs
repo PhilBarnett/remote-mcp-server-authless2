@@ -25,28 +25,31 @@ export async function runCurtainReadiness(payload, instanceId, env, step, ledger
   if (!env.CLICKUP_READ_TOKEN || !env.CLICKUP_PROJECTION_TOKEN) {
     throw new Error("Curtain readiness source or projection authorization missing");
   }
+  if (!env.BLINDMOTION_READS?.curtainPullRequest) throw new Error("Authenticated curtain GitHub source unavailable");
   let pr;
   for (let cycle = 0; cycle < 2; cycle++) {
     pr = await step.do(cycle ? "read-curtain-pull-request-after-reset" : "read-curtain-pull-request", retry, async () => {
-    const response = await fetcher("https://api.github.com/repos/" + repo + "/pulls/29", {
-      headers: { Accept: "application/vnd.github+json",
-        "User-Agent": "blindmotion-staging-coordinator" },
-      redirect: "manual",
-    });
+    const source = await env.BLINDMOTION_READS.curtainPullRequest();
+    if (source?.authentication !== "github_app_installation" || source.repositoryId !== 237606487 ||
+        !Number.isInteger(source.status) || source.status < 200 || source.status > 599) {
+      throw new Error("Authenticated curtain GitHub source identity unconfirmed");
+    }
+    const response = new Response(null, { status: source.status, headers: source.headers });
     if (!response.ok) {
       const wait = githubRateLimitWait(response);
       if (wait) return wait;
       throw githubReadbackError(response);
     }
-    const record = await response.json();
-    if (record.html_url !== prUrl || record.number !== 29 || typeof record.draft !== "boolean" ||
+    const record = source.record;
+    if (record?.html_url !== prUrl || record.number !== 29 || typeof record?.draft !== "boolean" || typeof record.merged !== "boolean" ||
         !/^[a-f0-9]{40}$/.test(record.head?.sha) || !["open", "closed"].includes(record.state)) {
       throw new Error("Curtain readiness PR identity or state unconfirmed");
     }
-    return { url: prUrl, head: record.head.sha, draft: record.draft, state: record.state };
+    return { url: prUrl, head: record.head.sha, draft: record.draft, state: record.state, merged: record.merged,
+      authentication: source.authentication };
   });
     if (pr?.sourceWait !== "github_rate_limit") break;
-    if (cycle === 1) throw new Error("GitHub rate limit persisted after bounded reset wait");
+    if (cycle === 1) throw new Error("GitHub rate limit persisted after bounded reset wait (HTTP " + pr.status + ", retryAt " + pr.retryAt + ")");
     await step.sleepUntil("curtain-github-rate-limit-reset", new Date(pr.retryAt));
   }
   const qa = await step.do("read-curtain-qa-evidence", retry, async () => {
@@ -84,3 +87,4 @@ export async function runCurtainReadiness(payload, instanceId, env, step, ledger
   });
   return project(saved, taskId, env.CLICKUP_PROJECTION_TOKEN, ledger, step, fetcher);
 }
+
