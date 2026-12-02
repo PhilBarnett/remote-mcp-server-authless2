@@ -204,7 +204,7 @@ def activate_business_assignment(settings, registration, expected_job, token, op
         raise RuntimeError("Reviewed staging text service binding is unavailable")
     if expected_job == CURTAIN_READINESS_JOB and any(
             by_name.get(name, {}).get("type") != "secret_text"
-            for name in ("CLICKUP_READ_TOKEN", "CLICKUP_PROJECTION_TOKEN", "GITHUB_READ_TOKEN")):
+            for name in ("CLICKUP_READ_TOKEN", "CLICKUP_PROJECTION_TOKEN")):
         raise RuntimeError("Readiness source or projection secret binding is unavailable")
     current = json.loads(by_name["SCHEDULED_BUSINESS_ASSIGNMENTS"]["text"])
     allowed = by_name["ALLOWED_BUSINESS_TASK_IDS"]["text"]

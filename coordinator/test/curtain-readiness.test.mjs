@@ -6,7 +6,7 @@ import { runCurtainReadiness } from "../curtain-readiness.mjs";
 const taskId = "14ym01uvycn";
 const job = { jobId: "bm-stage6-curtain-readiness-test", kind: "curtain-readiness", taskId };
 const env = { ALLOWED_BUSINESS_TASK_IDS: taskId, CLICKUP_READ_TOKEN: "read",
-  CLICKUP_PROJECTION_TOKEN: "write", GITHUB_READ_TOKEN: "github" };
+  CLICKUP_PROJECTION_TOKEN: "write" };
 const step = { do: (_name, _options, run) => run() };
 const pr = { html_url: "https://github.com/PhilBarnett/BmIdempiere/pull/29", number: 29,
   draft: true, state: "open", head: { sha: "a".repeat(40) } };
@@ -22,7 +22,10 @@ async function fixture(source = [], github = pr) {
     return true;
   } };
   const fetcher = async (url, options) => {
-    if (url.startsWith("https://api.github.com/")) return Response.json(github);
+    if (url.startsWith("https://api.github.com/")) {
+      assert.equal(options.headers.Authorization, undefined);
+      return Response.json(github);
+    }
     assert.equal(url, "https://api.clickup.com/api/v2/task/" + taskId + "/comment");
     if (options.method !== "POST") return Response.json({ comments });
     posts++;
