@@ -13,7 +13,7 @@ test('issues a repository-scoped read-only token and returns no credentials', as
     if (calls.length === 1) {
       assert.equal(url, 'https://api.github.com/app/installations/160530258/access_tokens');
       assert.equal(options.headers.Authorization, 'Bearer app-jwt');
-      assert.deepEqual(JSON.parse(options.body), { repository_ids: [237606487], permissions: { pull_requests: 'read' } });
+      assert.deepEqual(JSON.parse(options.body), { repository_ids: [1359135665], permissions: { pull_requests: 'read' } });
       return Response.json({ token: 'installation-secret' });
     }
     assert.equal(url, 'https://api.github.com/repos/PhilBarnett/BmIdempiere/pulls/29');
@@ -33,7 +33,7 @@ test('missing repository access fails closed without leaking the provider body',
   await assert.rejects(readCurtainGithubPullRequest(async () => 'jwt', '160530258', async () => {
     calls++;
     return Response.json({ message: 'sensitive diagnostic' }, { status: 422 });
-  }), /cannot issue BmIdempiere read-only access \(HTTP 422\)/);
+  }), /cannot issue existing-installation read-only access \(HTTP 422\)/);
   assert.equal(calls, 1);
 });
 

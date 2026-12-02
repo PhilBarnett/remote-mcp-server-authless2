@@ -1,8 +1,11 @@
 const repositoryId = 237606487;
+const installedRepositoryId = 1359135665;
 const pullRequestUrl = "https://api.github.com/repos/PhilBarnett/BmIdempiere/pulls/29";
 
 // The existing App key stays in Business MCP. The staging coordinator receives
 // only the fixed public PR fields and safe provider diagnostics, never a token.
+// Mint only for the already-selected MCP repository. GitHub installations also
+// include read-only public repository access; do not add BmIdempiere with write permissions.
 export async function readCurtainGithubPullRequest(
 	createJwt: () => Promise<string>,
 	installationId: string,
@@ -18,9 +21,9 @@ export async function readCurtainGithubPullRequest(
 	const issued = await fetcher("https://api.github.com/app/installations/" + installationId + "/access_tokens", {
 		method: "POST", redirect: "manual", signal: AbortSignal.timeout(15000),
 		headers: { ...headers(await createJwt()), "Content-Type": "application/json" },
-		body: JSON.stringify({ repository_ids: [repositoryId], permissions: { pull_requests: "read" } }),
+		body: JSON.stringify({ repository_ids: [installedRepositoryId], permissions: { pull_requests: "read" } }),
 	});
-	if (!issued.ok) throw new Error("Blindmotion GitHub App cannot issue BmIdempiere read-only access (HTTP " + issued.status + ")");
+	if (!issued.ok) throw new Error("Blindmotion GitHub App cannot issue existing-installation read-only access (HTTP " + issued.status + ")");
 	const credential = await issued.json() as { token?: string };
 	if (!credential.token) throw new Error("GitHub App read-only token issuance unconfirmed");
 	const response = await fetcher(pullRequestUrl, {
