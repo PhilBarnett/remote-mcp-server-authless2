@@ -5,7 +5,7 @@ import { runCurtainReadiness } from "../curtain-readiness.mjs";
 
 const taskId = "14ym01uvycn";
 const job = { jobId: "bm-stage6-curtain-readiness-test", kind: "curtain-readiness", taskId };
-const env = { ALLOWED_BUSINESS_TASK_IDS: taskId, CLICKUP_SOURCE_TOKEN: "read",
+const env = { ALLOWED_BUSINESS_TASK_IDS: taskId, CLICKUP_READ_TOKEN: "read",
   CLICKUP_PROJECTION_TOKEN: "write", GITHUB_READ_TOKEN: "github" };
 const step = { do: (_name, _options, run) => run() };
 const pr = { html_url: "https://github.com/PhilBarnett/BmIdempiere/pull/29", number: 29,
