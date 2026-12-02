@@ -21,7 +21,7 @@ export async function runCurtainReadiness(payload, instanceId, env, step, ledger
   const { intakeDigest, ...job } = payload;
   validateCurtainReadiness(job, instanceId, env);
   if (await observationKey(job) !== intakeDigest) throw new Error("Curtain readiness intake identity mismatch");
-  if (!env.CLICKUP_SOURCE_TOKEN || !env.CLICKUP_PROJECTION_TOKEN || !env.GITHUB_READ_TOKEN) {
+  if (!env.CLICKUP_READ_TOKEN || !env.CLICKUP_PROJECTION_TOKEN || !env.GITHUB_READ_TOKEN) {
     throw new Error("Curtain readiness source or projection authorization missing");
   }
   const pr = await step.do("read-curtain-pull-request", retry, async () => {
@@ -40,7 +40,7 @@ export async function runCurtainReadiness(payload, instanceId, env, step, ledger
   });
   const qa = await step.do("read-curtain-qa-evidence", retry, async () => {
     let pages = 0;
-    for await (const page of commentPages(taskId, env.CLICKUP_SOURCE_TOKEN, fetcher)) {
+    for await (const page of commentPages(taskId, env.CLICKUP_READ_TOKEN, fetcher)) {
       for (const comment of page) {
         const lines = comment.comment_text?.replace(/\r\n/g, "\n").split("\n") || [];
         const evidence = lines.find(line => line.startsWith("TestERP curtain QA: "));
