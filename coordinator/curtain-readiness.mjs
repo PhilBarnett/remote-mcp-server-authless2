@@ -1,3 +1,4 @@
+import { githubRateLimitWait, githubReadbackError } from "./cloudflare-ai.mjs";
 import { observationKey } from "./coordinator.mjs";
 import { project } from "./projection.mjs";
 import { commentPages } from "./receipt.mjs";
@@ -24,13 +25,19 @@ export async function runCurtainReadiness(payload, instanceId, env, step, ledger
   if (!env.CLICKUP_READ_TOKEN || !env.CLICKUP_PROJECTION_TOKEN) {
     throw new Error("Curtain readiness source or projection authorization missing");
   }
-  const pr = await step.do("read-curtain-pull-request", retry, async () => {
+  let pr;
+  for (let cycle = 0; cycle < 2; cycle++) {
+    pr = await step.do(cycle ? "read-curtain-pull-request-after-reset" : "read-curtain-pull-request", retry, async () => {
     const response = await fetcher("https://api.github.com/repos/" + repo + "/pulls/29", {
       headers: { Accept: "application/vnd.github+json",
         "User-Agent": "blindmotion-staging-coordinator" },
       redirect: "manual",
     });
-    if (!response.ok) throw new Error("GitHub readiness read failed (" + response.status + ")");
+    if (!response.ok) {
+      const wait = githubRateLimitWait(response);
+      if (wait) return wait;
+      throw githubReadbackError(response);
+    }
     const record = await response.json();
     if (record.html_url !== prUrl || record.number !== 29 || typeof record.draft !== "boolean" ||
         !/^[a-f0-9]{40}$/.test(record.head?.sha) || !["open", "closed"].includes(record.state)) {
@@ -38,6 +45,10 @@ export async function runCurtainReadiness(payload, instanceId, env, step, ledger
     }
     return { url: prUrl, head: record.head.sha, draft: record.draft, state: record.state };
   });
+    if (pr?.sourceWait !== "github_rate_limit") break;
+    if (cycle === 1) throw new Error("GitHub rate limit persisted after bounded reset wait");
+    await step.sleepUntil("curtain-github-rate-limit-reset", new Date(pr.retryAt));
+  }
   const qa = await step.do("read-curtain-qa-evidence", retry, async () => {
     let pages = 0;
     for await (const page of commentPages(taskId, env.CLICKUP_READ_TOKEN, fetcher)) {
