@@ -189,6 +189,9 @@ CURTAIN_READINESS_JOB = {
 }
 
 
+CURTAIN_READINESS_TRIAL_JOB = {**CURTAIN_READINESS_JOB, "jobId": "bm-stage6-curtain-readiness-02"}
+
+
 def activate_business_assignment(settings, registration, expected_job, token, opener):
     if set(registration) != {"job", "opensAt", "closesAt"} or registration["job"] != expected_job:
         raise RuntimeError("Staging text registration differs from accepted business assignment")
@@ -205,7 +208,7 @@ def activate_business_assignment(settings, registration, expected_job, token, op
     if expected_job == STAGING_TEXT_JOB and (
             service.get("type") != "service" or service.get("entrypoint") != "CoordinatorStagingText"):
         raise RuntimeError("Reviewed staging text service binding is unavailable")
-    if expected_job == CURTAIN_READINESS_JOB and any(
+    if expected_job.get("kind") == "curtain-readiness" and any(
             by_name.get(name, {}).get("type") != "secret_text"
             for name in ("CLICKUP_READ_TOKEN", "CLICKUP_PROJECTION_TOKEN")):
         raise RuntimeError("Readiness source or projection secret binding is unavailable")
@@ -214,7 +217,15 @@ def activate_business_assignment(settings, registration, expected_job, token, op
     if current == [registration] and allowed == expected_job["taskId"]:
         return {"state": "already_registered", "write_performed": False, "registration": registration}
     if current != [] or allowed != "":
-        raise RuntimeError("Another business registration is active")
+        previous_job = current[0].get("job") if isinstance(current, list) and len(current) == 1 else None
+        if expected_job != CURTAIN_READINESS_TRIAL_JOB or previous_job != CURTAIN_READINESS_JOB or allowed != expected_job["taskId"]:
+            raise RuntimeError("Another business registration is active")
+        prior_access, prior = read("/workflows/" + WORKFLOW + "/instances/" + CURTAIN_READINESS_JOB["jobId"], token, opener)
+        output = prior.get("output", {}) if isinstance(prior, dict) else {}
+        if not prior_access["success"] or not isinstance(prior, dict) or prior.get("status") != "complete" or output.get("jobId") != CURTAIN_READINESS_JOB["jobId"] or \
+                output.get("state") != "verified" or output.get("projection", {}).get("taskId") != expected_job["taskId"]:
+            raise RuntimeError("Original readiness trial must have a verified completion before the fresh trial")
+
     if datetime.datetime.now(datetime.timezone.utc) >= closes:
         raise RuntimeError("Registered start window has expired")
     result = update_variables(bindings, {
@@ -268,6 +279,27 @@ def recover_curtain_readiness(instance, token, opener):
             "write": evidence, "readback": readback, "observed_status": after.get("status")}
 
 
+
+def cleanup_curtain_readiness(settings, instance, registration, token, opener):
+    job = registration["job"]
+    output = instance.get("output", {}) if isinstance(instance, dict) else {}
+    if job not in [CURTAIN_READINESS_JOB, CURTAIN_READINESS_TRIAL_JOB] or not isinstance(instance, dict) or \
+            instance.get("status") != "complete" or output.get("jobId") != job["jobId"] or \
+            output.get("state") != "verified" or output.get("projection", {}).get("taskId") != job["taskId"] or \
+            not output.get("projection", {}).get("commentId"):
+        raise RuntimeError("Readiness cleanup requires the exact completed job and verified projection")
+    bindings = settings["bindings"]
+    by_name = {b["name"]: b for b in bindings}
+    current = json.loads(by_name["SCHEDULED_BUSINESS_ASSIGNMENTS"]["text"])
+    allowed = by_name["ALLOWED_BUSINESS_TASK_IDS"]["text"]
+    if current == [] and allowed == "":
+        return {"state": "already_clean", "write_performed": False}
+    if current != [registration] or allowed != job["taskId"]:
+        raise RuntimeError("Current business registration differs from the completed readiness job")
+    return update_variables(bindings, {"SCHEDULED_BUSINESS_ASSIGNMENTS": "[]",
+                                      "ALLOWED_BUSINESS_TASK_IDS": ""}, token, opener)
+
+
 def main():
     token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
     if not token:
@@ -277,12 +309,18 @@ def main():
     opener = urllib.request.build_opener(NoRedirect)
     request_path = Path("operations/coordinator-staging.json")
     operation = json.loads(request_path.read_text()) if request_path.exists() else {"action": "inspect"}
-    readiness_actions = {"register_curtain_readiness", "inspect_curtain_readiness", "recover_curtain_readiness"}
+    readiness_actions = {"register_curtain_readiness", "inspect_curtain_readiness", "recover_curtain_readiness", "cleanup_curtain_readiness"}
     staging_actions = {"register_staging_text", "inspect_staging_text", "cleanup_staging_text"} | readiness_actions
     if operation.get("action") in staging_actions:
         if set(operation) != {"action", "registration"}:
             raise RuntimeError("Invalid staging text activation request")
-        expected_job = CURTAIN_READINESS_JOB if operation["action"] in readiness_actions else STAGING_TEXT_JOB
+        expected_job = STAGING_TEXT_JOB
+        if operation["action"] in readiness_actions:
+            expected_job = CURTAIN_READINESS_JOB
+            if operation["registration"].get("job") == CURTAIN_READINESS_TRIAL_JOB:
+                expected_job = CURTAIN_READINESS_TRIAL_JOB
+        if operation["action"] == "recover_curtain_readiness" and expected_job != CURTAIN_READINESS_JOB:
+            raise RuntimeError("Only the original diagnosed instance has a recovery operation")
         if operation["registration"].get("job") != expected_job:
             raise RuntimeError("Unexpected registered staging text assignment")
     elif set(operation) != {"action"} or operation["action"] not in {"inspect", "cleanup_completed_commissioning", "inspect_reconciliation"}:
@@ -347,6 +385,10 @@ def main():
         if not instance_evidence["success"]:
             raise RuntimeError("Original readiness instance access is unverified")
         report["recovery"] = recover_curtain_readiness(instance, token, opener)
+    if operation["action"] == "cleanup_curtain_readiness":
+        if not settings_evidence["success"] or not instance_evidence["success"]:
+            raise RuntimeError("Readiness cleanup source or settings access is unverified")
+        report["cleanup"] = cleanup_curtain_readiness(settings, instance, operation["registration"], token, opener)
     print(json.dumps(report, indent=2, sort_keys=True))
     expected_pending = operation["action"] in {"register_staging_text", "register_curtain_readiness"} and instance_evidence["http_status"] == 404
     if not settings_evidence["success"] or (not instance_evidence["success"] and not expected_pending):
