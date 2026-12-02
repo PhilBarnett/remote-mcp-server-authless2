@@ -24,7 +24,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def request_api(path, token, opener, settings=None, query=None):
+def request_api(path, token, opener, settings=None, query=None, status_update=None):
     headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
     data = None
     if settings is not None:
@@ -36,9 +36,12 @@ def request_api(path, token, opener, settings=None, query=None):
     if query is not None:
         data = json.dumps(query).encode()
         headers["Content-Type"] = "application/json"
+    if status_update is not None:
+        data = json.dumps(status_update).encode()
+        headers["Content-Type"] = "application/json"
     request = urllib.request.Request(
         "https://api.cloudflare.com/client/v4/accounts/" + ACCOUNT + path,
-        headers=headers, data=data, method="POST" if query is not None else "PATCH" if settings is not None else "GET",
+        headers=headers, data=data, method="PATCH" if status_update is not None else "POST" if query is not None else "PATCH" if settings is not None else "GET",
     )
     try:
         response = opener.open(request, timeout=30)
@@ -245,6 +248,26 @@ def cleanup_staging_text(settings, instance, registration, token, opener):
                                      "ALLOWED_BUSINESS_TASK_IDS": ""}, token, opener)
 
 
+
+def recover_curtain_readiness(instance, token, opener):
+    if not isinstance(instance, dict):
+        raise RuntimeError("Original readiness instance is unavailable")
+    if instance.get("status") in {"complete", "queued", "running", "waiting"}:
+        return {"state": "already_active_or_complete", "restart_performed": False}
+    if instance.get("status") != "errored" or instance.get("error", {}).get("message") != "Missing verified ledger entry":
+        raise RuntimeError("Original readiness failure differs from the diagnosed ledger prerequisite")
+    path = "/workflows/" + WORKFLOW + "/instances/" + CURTAIN_READINESS_JOB["jobId"]
+    # Retain the completed PR read. Re-run the QA read and following steps,
+    # including durable verdict persistence before the failed projection.
+    evidence, _ = request_api(path + "/status", token, opener,
+                             status_update={"status": "restart", "from": {"name": "read-curtain-qa-evidence"}})
+    readback, after = read(path, token, opener)
+    if not evidence["success"] or not readback["success"]:
+        raise RuntimeError("Original instance recovery is unconfirmed; inspect before retry")
+    return {"state": "restart_requested", "restart_performed": True,
+            "write": evidence, "readback": readback, "observed_status": after.get("status")}
+
+
 def main():
     token = os.environ.get("CLOUDFLARE_API_TOKEN", "")
     if not token:
@@ -254,7 +277,7 @@ def main():
     opener = urllib.request.build_opener(NoRedirect)
     request_path = Path("operations/coordinator-staging.json")
     operation = json.loads(request_path.read_text()) if request_path.exists() else {"action": "inspect"}
-    readiness_actions = {"register_curtain_readiness", "inspect_curtain_readiness"}
+    readiness_actions = {"register_curtain_readiness", "inspect_curtain_readiness", "recover_curtain_readiness"}
     staging_actions = {"register_staging_text", "inspect_staging_text", "cleanup_staging_text"} | readiness_actions
     if operation.get("action") in staging_actions:
         if set(operation) != {"action", "registration"}:
@@ -320,6 +343,10 @@ def main():
         if not settings_evidence["success"] or not instance_evidence["success"]:
             raise RuntimeError("Staging job/settings access is unverified")
         report["cleanup"] = cleanup_staging_text(settings, instance, operation["registration"], token, opener)
+    if operation["action"] == "recover_curtain_readiness":
+        if not instance_evidence["success"]:
+            raise RuntimeError("Original readiness instance access is unverified")
+        report["recovery"] = recover_curtain_readiness(instance, token, opener)
     print(json.dumps(report, indent=2, sort_keys=True))
     expected_pending = operation["action"] in {"register_staging_text", "register_curtain_readiness"} and instance_evidence["http_status"] == 404
     if not settings_evidence["success"] or (not instance_evidence["success"] and not expected_pending):
