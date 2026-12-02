@@ -178,8 +178,15 @@ def update_variables(bindings, replacements, token, opener):
             "write": evidence, "readback": read_evidence}
 
 
-def activate_staging_text(settings, registration, token, opener):
-    expected_job = {"jobId": "bm-stage6-staging-text-01", "kind": "staging-text", "taskId": "14ym01uvyd5"}
+STAGING_TEXT_JOB = {"jobId": "bm-stage6-staging-text-01", "kind": "staging-text", "taskId": "14ym01uvyd5"}
+CURTAIN_READINESS_JOB = {
+    "jobId": "bm-stage6-curtain-readiness-01",
+    "kind": "curtain-readiness",
+    "taskId": "14ym01uvycn",
+}
+
+
+def activate_business_assignment(settings, registration, expected_job, token, opener):
     if set(registration) != {"job", "opensAt", "closesAt"} or registration["job"] != expected_job:
         raise RuntimeError("Staging text registration differs from accepted business assignment")
     opens = datetime.datetime.fromisoformat(registration["opensAt"].replace("Z", "+00:00"))
@@ -192,8 +199,13 @@ def activate_staging_text(settings, registration, token, opener):
     if len(by_name) != len(bindings) or any(by_name.get(name, {}).get("type") != "plain_text"
             for name in ("SCHEDULED_BUSINESS_ASSIGNMENTS", "ALLOWED_BUSINESS_TASK_IDS")):
         raise RuntimeError("Staging registration binding inventory changed")
-    if service.get("type") != "service" or service.get("entrypoint") != "CoordinatorStagingText":
+    if expected_job == STAGING_TEXT_JOB and (
+            service.get("type") != "service" or service.get("entrypoint") != "CoordinatorStagingText"):
         raise RuntimeError("Reviewed staging text service binding is unavailable")
+    if expected_job == CURTAIN_READINESS_JOB and any(
+            by_name.get(name, {}).get("type") != "secret_text"
+            for name in ("CLICKUP_READ_TOKEN", "CLICKUP_PROJECTION_TOKEN", "GITHUB_READ_TOKEN")):
+        raise RuntimeError("Readiness source or projection secret binding is unavailable")
     current = json.loads(by_name["SCHEDULED_BUSINESS_ASSIGNMENTS"]["text"])
     allowed = by_name["ALLOWED_BUSINESS_TASK_IDS"]["text"]
     if current == [registration] and allowed == expected_job["taskId"]:
@@ -207,6 +219,10 @@ def activate_staging_text(settings, registration, token, opener):
         "ALLOWED_BUSINESS_TASK_IDS": expected_job["taskId"],
     }, token, opener)
     return {**result, "state": "verified_registered", "registration": registration}
+
+
+def activate_staging_text(settings, registration, token, opener):
+    return activate_business_assignment(settings, registration, STAGING_TEXT_JOB, token, opener)
 
 
 def cleanup_staging_text(settings, instance, registration, token, opener):
@@ -238,12 +254,13 @@ def main():
     opener = urllib.request.build_opener(NoRedirect)
     request_path = Path("operations/coordinator-staging.json")
     operation = json.loads(request_path.read_text()) if request_path.exists() else {"action": "inspect"}
-    staging_actions = {"register_staging_text", "inspect_staging_text", "cleanup_staging_text"}
+    readiness_actions = {"register_curtain_readiness", "inspect_curtain_readiness"}
+    staging_actions = {"register_staging_text", "inspect_staging_text", "cleanup_staging_text"} | readiness_actions
     if operation.get("action") in staging_actions:
         if set(operation) != {"action", "registration"}:
             raise RuntimeError("Invalid staging text activation request")
-        if operation["registration"].get("job") != {
-                "jobId": "bm-stage6-staging-text-01", "kind": "staging-text", "taskId": "14ym01uvyd5"}:
+        expected_job = CURTAIN_READINESS_JOB if operation["action"] in readiness_actions else STAGING_TEXT_JOB
+        if operation["registration"].get("job") != expected_job:
             raise RuntimeError("Unexpected registered staging text assignment")
     elif set(operation) != {"action"} or operation["action"] not in {"inspect", "cleanup_completed_commissioning", "inspect_reconciliation"}:
         raise RuntimeError("Unsupported staging operation")
@@ -280,7 +297,7 @@ def main():
             report["instance"]["result"] = {
                 key: output.get(key) for key in ["jobId", "state", "runtime", "modelCalls", "sourceDigest"]
             }
-            if output.get("kind") == "staging-text":
+            if output.get("kind") in {"staging-text", "curtain-readiness"}:
                 report["instance"]["result"]["evidence"] = output.get("evidence")
                 report["instance"]["result"]["projection"] = output.get("projection")
     if operation["action"] == "cleanup_completed_commissioning":
@@ -289,11 +306,11 @@ def main():
         report["cleanup"] = clean_completed_registration(settings, instance, token, opener)
     if operation["action"] == "inspect_reconciliation":
         report["reconciliation"] = inspect_reconciliation(token, opener)
-    if operation["action"] == "register_staging_text":
+    if operation["action"] in {"register_staging_text", "register_curtain_readiness"}:
         if not settings_evidence["success"]:
             raise RuntimeError("Staging settings access is unverified")
-        report["activation"] = activate_staging_text(settings, operation["registration"], token, opener)
-    if operation["action"] == "inspect_staging_text":
+        report["activation"] = activate_business_assignment(settings, operation["registration"], expected_job, token, opener)
+    if operation["action"] in {"inspect_staging_text", "inspect_curtain_readiness"}:
         opens = datetime.datetime.fromisoformat(operation["registration"]["opensAt"].replace("Z", "+00:00"))
         report["reconciliation"] = inspect_reconciliation(token, opener, observed_instance, {
             "from": int(opens.timestamp() * 1000),
@@ -304,7 +321,7 @@ def main():
             raise RuntimeError("Staging job/settings access is unverified")
         report["cleanup"] = cleanup_staging_text(settings, instance, operation["registration"], token, opener)
     print(json.dumps(report, indent=2, sort_keys=True))
-    expected_pending = operation["action"] == "register_staging_text" and instance_evidence["http_status"] == 404
+    expected_pending = operation["action"] in {"register_staging_text", "register_curtain_readiness"} and instance_evidence["http_status"] == 404
     if not settings_evidence["success"] or (not instance_evidence["success"] and not expected_pending):
         raise SystemExit(1)
 

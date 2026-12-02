@@ -2,6 +2,7 @@ import { DurableObject, WorkflowEntrypoint } from "cloudflare:workers";
 import { coordinate, initLedger, readVerdict, recordVerdict, observationKey } from "./coordinator.mjs";
 import { readReceipts } from "./receipt.mjs";
 import { project } from "./projection.mjs";
+import { runCurtainReadiness } from "./curtain-readiness.mjs";
 import { inspectPullRequest } from "./pull-request.mjs";
 import { dispatchScheduledInspection } from "./schedule.mjs";
 import { recoveryRegistration, pauseAfterVerifiedCheckpoint } from "./recovery-gate.mjs";
@@ -124,6 +125,10 @@ export class ReceiptVerification extends WorkflowEntrypoint {
 
 export class PullRequestInspection extends WorkflowEntrypoint {
   async run(event, step) {
+    if (event.payload.kind === "curtain-readiness") {
+      const ledger = this.env.VERDICTS.get(this.env.VERDICTS.idFromName(event.instanceId));
+      return runCurtainReadiness(event.payload, event.instanceId, this.env, step, ledger);
+    }
     if (event.payload.kind === "staging-text") {
       const ledger = this.env.VERDICTS.get(this.env.VERDICTS.idFromName(event.instanceId));
       return runStagingText(event.payload, event.instanceId, this.env, step, ledger);
