@@ -1,0 +1,67 @@
+import { observationKey } from "./coordinator.mjs";
+import { project } from "./projection.mjs";
+import { commentPages } from "./receipt.mjs";
+
+const repo = "PhilBarnett/BmIdempiere";
+const taskId = "14ym01uvycn";
+const prUrl = "https://github.com/" + repo + "/pull/29";
+const retry = { retries: { limit: 2, delay: "2 seconds", backoff: "exponential" }, timeout: "1 minute" };
+
+export function validateCurtainReadiness(job, instanceId, env) {
+  if (Object.keys(job).sort().join(",") !== "jobId,kind,taskId" ||
+      job.kind !== "curtain-readiness" || job.taskId !== taskId ||
+      job.jobId !== instanceId || !/^bm-stage6-curtain-readiness-[a-z0-9-]{1,40}$/.test(instanceId) ||
+      !(env.ALLOWED_BUSINESS_TASK_IDS || "").split(",").map(id => id.trim()).includes(taskId)) {
+    throw new Error("Invalid registered curtain readiness assignment");
+  }
+  return job;
+}
+
+export async function runCurtainReadiness(payload, instanceId, env, step, ledger, fetcher = fetch) {
+  const { intakeDigest, ...job } = payload;
+  validateCurtainReadiness(job, instanceId, env);
+  if (await observationKey(job) !== intakeDigest) throw new Error("Curtain readiness intake identity mismatch");
+  if (!env.CLICKUP_SOURCE_TOKEN || !env.CLICKUP_PROJECTION_TOKEN || !env.GITHUB_READ_TOKEN) {
+    throw new Error("Curtain readiness source or projection authorization missing");
+  }
+  const pr = await step.do("read-curtain-pull-request", retry, async () => {
+    const response = await fetcher("https://api.github.com/repos/" + repo + "/pulls/29", {
+      headers: { Authorization: "Bearer " + env.GITHUB_READ_TOKEN, Accept: "application/vnd.github+json",
+        "User-Agent": "blindmotion-staging-coordinator" },
+      redirect: "manual",
+    });
+    if (!response.ok) throw new Error("GitHub readiness read failed (" + response.status + ")");
+    const record = await response.json();
+    if (record.html_url !== prUrl || record.number !== 29 || typeof record.draft !== "boolean" ||
+        !/^[a-f0-9]{40}$/.test(record.head?.sha) || !["open", "closed"].includes(record.state)) {
+      throw new Error("Curtain readiness PR identity or state unconfirmed");
+    }
+    return { url: prUrl, head: record.head.sha, draft: record.draft, state: record.state };
+  });
+  const qa = await step.do("read-curtain-qa-evidence", retry, async () => {
+    let pages = 0;
+    for await (const page of commentPages(taskId, env.CLICKUP_SOURCE_TOKEN, fetcher)) {
+      for (const comment of page) {
+        const lines = comment.comment_text?.replace(/\r\n/g, "\n").split("\n") || [];
+        const evidence = lines.find(line => line.startsWith("TestERP curtain QA: "));
+        if (evidence && /^\d+$/.test(String(comment.id))) {
+          return { id: String(comment.id), summary: evidence.slice(0, 600) };
+        }
+      }
+      if (++pages >= 5) break;
+    }
+    return null;
+  });
+  const verdict = {
+    ...job, intakeDigest, state: "verified", runtime: "Cloudflare Workflows",
+    reference: "Curtain importer release readiness", receipts: qa ? [{ id: qa.id }] : [],
+    evidence: { pr, qa },
+    next: [
+      pr.url + " is " + pr.state + (pr.draft ? " (draft)" : "") + " at " + pr.head + ".",
+      qa ? qa.summary + " https://app.clickup.com/t/" + taskId + "?comment=" + qa.id
+        : "A current TestERP curtain QA result is missing from the originating task.",
+      "Release readiness requires the QA owner to confirm the native import, saved motor and control quantities, and matching manufacturing BOM against the PR head.",
+    ].join(" "),
+  };
+  return project(verdict, taskId, env.CLICKUP_PROJECTION_TOKEN, ledger, step, fetcher);
+}
