@@ -12,10 +12,13 @@ const step = { do: (_name, _options, run) => run() };
 const pr = { html_url: "https://github.com/PhilBarnett/BmIdempiere/pull/29", number: 29,
   draft: true, state: "open", head: { sha: "a".repeat(40) } };
 
-async function fixture(source = [], github = pr) {
+async function fixture(source = [], github = pr, limited = false) {
   const payload = { ...job, intakeDigest: await observationKey(job) };
   const comments = [...source];
   let posts = 0;
+  let sourceReads = 0;
+  const pauses = [];
+  const workflowStep = { do: step.do, sleepUntil: async (name, date) => pauses.push({ name, date }) };
   let reserved = false;
   const db = new DatabaseSync(":memory:");
   const sql = { exec: (query, ...args) => db.prepare(query).all(...args) };
@@ -32,6 +35,11 @@ async function fixture(source = [], github = pr) {
   const fetcher = async (url, options) => {
     if (url.startsWith("https://api.github.com/")) {
       assert.equal(options.headers.Authorization, undefined);
+      sourceReads++;
+      if (limited && sourceReads === 1) {
+        return new Response("", { status: 403, headers: { "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 60) } });
+      }
       return Response.json(github);
     }
     assert.equal(url, "https://api.clickup.com/api/v2/task/" + taskId + "/comment");
@@ -40,8 +48,8 @@ async function fixture(source = [], github = pr) {
     comments.unshift({ id: "99", date: "1796150000000", comment_text: JSON.parse(options.body).comment_text });
     return Response.json({ id: "99" });
   };
-  return { run: (overrides = {}) => runCurtainReadiness({ ...payload, ...overrides }, job.jobId, env, step, ledger, fetcher),
-    get posts() { return posts; }, ledger, comments };
+  return { run: (overrides = {}) => runCurtainReadiness({ ...payload, ...overrides }, job.jobId, env, workflowStep, ledger, fetcher),
+    get posts() { return posts; }, get sourceReads() { return sourceReads; }, pauses, ledger, comments };
 }
 
 test("reads exact evidence and verifies one projection on replay", async () => {
@@ -77,4 +85,14 @@ test("failed durable readback prevents ClickUp projection", async () => {
   f.ledger.read = async () => ({ digest: "different", result: {} });
   await assert.rejects(f.run(), /durable readback/);
   assert.equal(f.posts, 0);
+});
+
+test("rate-limited GitHub read waits durably before the successful read", async () => {
+  const f = await fixture([], pr, true);
+  const result = await f.run();
+  assert.equal(result.state, "verified");
+  assert.equal(f.sourceReads, 2);
+  assert.equal(f.pauses.length, 1);
+  assert.equal(f.pauses[0].name, "curtain-github-rate-limit-reset");
+  assert.equal(f.posts, 1);
 });
