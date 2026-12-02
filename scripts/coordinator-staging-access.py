@@ -267,14 +267,15 @@ def recover_curtain_readiness(instance, token, opener, job):
         return {"state": "already_active_or_complete", "restart_performed": False}
     errors = {
         CURTAIN_READINESS_JOB["jobId"]: ("Missing verified ledger entry", "read-curtain-qa-evidence"),
-        CURTAIN_READINESS_TRIAL_JOB["jobId"]: ("GitHub readiness read failed (403)", "read-curtain-pull-request"),
+        CURTAIN_READINESS_TRIAL_JOB["jobId"]: ({"GitHub readiness read failed (403)", "GitHub rate limit persisted after bounded reset wait"}, "read-curtain-pull-request"),
     }
     expected_error, checkpoint = errors[job["jobId"]]
-    if instance.get("status") != "errored" or instance.get("error", {}).get("message") != expected_error:
+    accepted_errors = expected_error if isinstance(expected_error, set) else {expected_error}
+    if instance.get("status") != "errored" or instance.get("error", {}).get("message") not in accepted_errors:
         raise RuntimeError("Readiness failure differs from the diagnosed condition")
     path = "/workflows/" + WORKFLOW + "/instances/" + job["jobId"]
-    # Retain the completed PR read. Re-run the QA read and following steps,
-    # including durable verdict persistence before the failed projection.
+    # Recover only the exact diagnosed original instance at its failed source.
+    # Retain its job ID, intake reservation and duplicate-projection guard.
     evidence, _ = request_api(path + "/status", token, opener,
                              status_update={"status": "restart", "from": {"name": checkpoint}})
     readback, after = read(path, token, opener)
@@ -359,7 +360,7 @@ def main():
         output = instance.get("output")
         if isinstance(output, dict):
             report["instance"]["result"] = {
-                key: output.get(key) for key in ["jobId", "state", "runtime", "modelCalls", "sourceDigest"]
+                key: output.get(key) for key in ["jobId", "state", "runtime", "modelCalls", "sourceDigest", "intakeDigest"]
             }
             if output.get("kind") in {"staging-text", "curtain-readiness"}:
                 report["instance"]["result"]["evidence"] = output.get("evidence")
