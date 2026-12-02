@@ -1,3 +1,4 @@
+import { validateCurtainReadiness } from "./curtain-readiness.mjs";
 import { observationKey } from "./coordinator.mjs";
 import { validateStagingTextJob } from "./staging-text.mjs";
 
@@ -16,6 +17,7 @@ function calendarDate(value) {
 }
 
 export function validateBusinessAssignment(job, instanceId, env) {
+  if (job?.kind === "curtain-readiness") return validateCurtainReadiness(job, instanceId, env);
   if (job?.kind === "staging-text") return validateStagingTextJob(job, instanceId, env);
   const allowedTasks = (env.ALLOWED_BUSINESS_TASK_IDS || "").split(",").map(value => value.trim()).filter(Boolean);
   if (!exactKeys(job, ["jobId", "kind", "taskId", "method", "query", "maxPages"]) ||
