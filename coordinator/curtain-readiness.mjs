@@ -63,5 +63,13 @@ export async function runCurtainReadiness(payload, instanceId, env, step, ledger
       "Release readiness requires the QA owner to confirm the native import, saved motor and control quantities, and matching manufacturing BOM against the PR head.",
     ].join(" "),
   };
-  return project(verdict, taskId, env.CLICKUP_PROJECTION_TOKEN, ledger, step, fetcher);
+  const saved = await step.do("persist-curtain-readiness", retry, async () => {
+    await ledger.record(job.jobId, intakeDigest, verdict);
+    const stored = await ledger.read(job.jobId);
+    if (stored?.digest !== intakeDigest || JSON.stringify(stored.result) !== JSON.stringify(verdict)) {
+      throw new Error("Curtain readiness outcome failed durable readback");
+    }
+    return stored.result;
+  });
+  return project(saved, taskId, env.CLICKUP_PROJECTION_TOKEN, ledger, step, fetcher);
 }
