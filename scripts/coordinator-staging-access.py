@@ -260,18 +260,23 @@ def cleanup_staging_text(settings, instance, registration, token, opener):
 
 
 
-def recover_curtain_readiness(instance, token, opener):
+def recover_curtain_readiness(instance, token, opener, job):
     if not isinstance(instance, dict):
         raise RuntimeError("Original readiness instance is unavailable")
     if instance.get("status") in {"complete", "queued", "running", "waiting"}:
         return {"state": "already_active_or_complete", "restart_performed": False}
-    if instance.get("status") != "errored" or instance.get("error", {}).get("message") != "Missing verified ledger entry":
-        raise RuntimeError("Original readiness failure differs from the diagnosed ledger prerequisite")
-    path = "/workflows/" + WORKFLOW + "/instances/" + CURTAIN_READINESS_JOB["jobId"]
+    errors = {
+        CURTAIN_READINESS_JOB["jobId"]: ("Missing verified ledger entry", "read-curtain-qa-evidence"),
+        CURTAIN_READINESS_TRIAL_JOB["jobId"]: ("GitHub readiness read failed (403)", "read-curtain-pull-request"),
+    }
+    expected_error, checkpoint = errors[job["jobId"]]
+    if instance.get("status") != "errored" or instance.get("error", {}).get("message") != expected_error:
+        raise RuntimeError("Readiness failure differs from the diagnosed condition")
+    path = "/workflows/" + WORKFLOW + "/instances/" + job["jobId"]
     # Retain the completed PR read. Re-run the QA read and following steps,
     # including durable verdict persistence before the failed projection.
     evidence, _ = request_api(path + "/status", token, opener,
-                             status_update={"status": "restart", "from": {"name": "read-curtain-qa-evidence"}})
+                             status_update={"status": "restart", "from": {"name": checkpoint}})
     readback, after = read(path, token, opener)
     if not evidence["success"] or not readback["success"]:
         raise RuntimeError("Original instance recovery is unconfirmed; inspect before retry")
@@ -319,8 +324,6 @@ def main():
             expected_job = CURTAIN_READINESS_JOB
             if operation["registration"].get("job") == CURTAIN_READINESS_TRIAL_JOB:
                 expected_job = CURTAIN_READINESS_TRIAL_JOB
-        if operation["action"] == "recover_curtain_readiness" and expected_job != CURTAIN_READINESS_JOB:
-            raise RuntimeError("Only the original diagnosed instance has a recovery operation")
         if operation["registration"].get("job") != expected_job:
             raise RuntimeError("Unexpected registered staging text assignment")
     elif set(operation) != {"action"} or operation["action"] not in {"inspect", "cleanup_completed_commissioning", "inspect_reconciliation"}:
@@ -384,7 +387,7 @@ def main():
     if operation["action"] == "recover_curtain_readiness":
         if not instance_evidence["success"]:
             raise RuntimeError("Original readiness instance access is unverified")
-        report["recovery"] = recover_curtain_readiness(instance, token, opener)
+        report["recovery"] = recover_curtain_readiness(instance, token, opener, expected_job)
     if operation["action"] == "cleanup_curtain_readiness":
         if not settings_evidence["success"] or not instance_evidence["success"]:
             raise RuntimeError("Readiness cleanup source or settings access is unverified")
