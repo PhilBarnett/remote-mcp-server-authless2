@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { observationKey } from "../coordinator.mjs";
+import { observationKey, initLedger, recordVerdict, readVerdict } from "../coordinator.mjs";
+import { DatabaseSync } from "node:sqlite";
 import { runCurtainReadiness } from "../curtain-readiness.mjs";
 
 const taskId = "14ym01uvycn";
@@ -16,7 +17,14 @@ async function fixture(source = [], github = pr) {
   const comments = [...source];
   let posts = 0;
   let reserved = false;
-  const ledger = { async reserveProjection() {
+  const db = new DatabaseSync(":memory:");
+  const sql = { exec: (query, ...args) => db.prepare(query).all(...args) };
+  initLedger(sql);
+  const ledger = {
+    async record(jobId, digest, verdict) { return recordVerdict(sql, jobId, digest, verdict); },
+    async read(jobId) { return readVerdict(sql, jobId); },
+    async reserveProjection(jobId) {
+    if (!readVerdict(sql, jobId)) throw new Error("Missing verified ledger entry");
     if (reserved) return false;
     reserved = true;
     return true;
@@ -33,13 +41,14 @@ async function fixture(source = [], github = pr) {
     return Response.json({ id: "99" });
   };
   return { run: (overrides = {}) => runCurtainReadiness({ ...payload, ...overrides }, job.jobId, env, step, ledger, fetcher),
-    get posts() { return posts; }, comments };
+    get posts() { return posts; }, ledger, comments };
 }
 
 test("reads exact evidence and verifies one projection on replay", async () => {
   const f = await fixture([{ id: "12", date: "1796150000000", comment_text: "TestERP curtain QA: Order 9258 failed mapping." }]);
   const result = await f.run();
   assert.deepEqual(result.projection, { taskId, commentId: "99" });
+  assert.equal((await f.ledger.read(job.jobId)).result.evidence.pr.draft, true);
   assert.equal(result.evidence.pr.draft, true);
   assert.equal(result.evidence.qa.id, "12");
   assert.match(f.comments[0].comment_text, /9258 failed mapping/);
@@ -59,5 +68,13 @@ test("missing evidence and invalid assignments cannot imply readiness", async ()
 test("wrong GitHub PR stops before projection", async () => {
   const f = await fixture([], { ...pr, number: 30 });
   await assert.rejects(f.run(), /PR identity/);
+  assert.equal(f.posts, 0);
+});
+
+
+test("failed durable readback prevents ClickUp projection", async () => {
+  const f = await fixture();
+  f.ledger.read = async () => ({ digest: "different", result: {} });
+  await assert.rejects(f.run(), /durable readback/);
   assert.equal(f.posts, 0);
 });
