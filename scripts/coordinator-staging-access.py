@@ -3,6 +3,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import time
 import urllib.error
 import urllib.request
 
@@ -153,32 +154,90 @@ def clean_completed_registration(settings, instance, token, opener):
     return update_variables(bindings, replacements, token, opener)
 
 
+def settings_receipt(stage, evidence, **details):
+    # Persist only provider receipt fields and comparison metadata, never values.
+    receipt = {key: evidence.get(key) for key in
+               ("http_status", "success", "ray", "error_codes")}
+    print(json.dumps({"event": "coordinator_settings_" + stage,
+                      "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                      "receipt": receipt, **details}, sort_keys=True), flush=True)
+
+
+def binding_differences(before, after, replacements):
+    if not isinstance(after, dict) or not isinstance(after.get("bindings"), list):
+        return [{"name": "<inventory>", "fields": ["bindings"]}]
+    stored = after["bindings"]
+    if any(not isinstance(b, dict) or not isinstance(b.get("name"), str) for b in stored):
+        return [{"name": "<inventory>", "fields": ["invalid_binding"]}]
+    by_name = {b["name"]: b for b in stored}
+    if len(by_name) != len(stored):
+        return [{"name": "<inventory>", "fields": ["duplicate_names"]}]
+    differences = []
+    for name in sorted(set(before) | set(by_name)):
+        if name not in before or name not in by_name:
+            differences.append({"name": name, "fields": ["presence"]})
+            continue
+        expected = dict(before[name])
+        if name in replacements:
+            expected["text"] = replacements[name]
+        fields = sorted(key for key in set(expected) | set(by_name[name])
+                        if key not in expected or key not in by_name[name]
+                        or expected[key] != by_name[name][key])
+        if fields:
+            differences.append({"name": name, "fields": fields})
+    return differences
+
+
 def update_variables(bindings, replacements, token, opener):
     by_name = {b["name"]: b for b in bindings}
+    if len(by_name) != len(bindings) or not set(replacements) <= set(by_name):
+        raise RuntimeError("Invalid settings binding inventory; no write performed")
     next_bindings = [
         {"name": b["name"], "type": "plain_text", "text": replacements[b["name"]]}
         if b["name"] in replacements else {"name": b["name"], "type": "inherit"}
         for b in bindings
     ]
-    evidence, _ = request_api(
-        "/workers/scripts/" + WORKER + "/settings", token, opener, {"bindings": next_bindings},
-    )
-    # Always reconcile the stored settings after the write. A subsequent run checks
-    # the clean state before considering another write.
-    read_evidence, after = read("/workers/scripts/" + WORKER + "/settings", token, opener)
-    if not read_evidence["success"] or not isinstance(after, dict):
-        raise RuntimeError("Settings write readback is unavailable; inspect before retry")
-    after_bindings = {b["name"]: b for b in after["bindings"]}
-    if set(after_bindings) != set(by_name):
-        raise RuntimeError("Settings readback binding inventory differs")
-    for name, before in by_name.items():
-        expected_binding = dict(before)
-        if name in replacements:
-            expected_binding["text"] = replacements[name]
-        if after_bindings[name] != expected_binding:
-            raise RuntimeError("Settings readback differs for binding " + name)
-    return {"state": "verified_clean", "write_performed": True,
-            "write": evidence, "readback": read_evidence}
+    path = "/workers/scripts/" + WORKER + "/settings"
+    try:
+        evidence, _ = request_api(path, token, opener, {"bindings": next_bindings})
+    except Exception as error:
+        # The provider may have applied an unacknowledged write. Never retry it.
+        evidence = {"success": False}
+        settings_receipt("write", evidence, error_type=type(error).__name__)
+    else:
+        settings_receipt("write", evidence)
+    write_confirmed = (evidence.get("success") is True
+                       and isinstance(evidence.get("http_status"), int)
+                       and 200 <= evidence["http_status"] < 300)
+    readbacks = []
+    # A confirmed write gets at most three GETs (1s + 2s backoff). A refused or
+    # uncertain write gets one diagnostic GET, and can never become verified.
+    for attempt in range(1, 4 if write_confirmed else 2):
+        if attempt > 1:
+            time.sleep(attempt - 1)
+        try:
+            read_evidence, after = read(path, token, opener)
+        except Exception as error:
+            read_evidence = {"success": False}
+            differences = [{"name": "<readback>", "fields": ["unavailable"]}]
+            settings_receipt("readback", read_evidence, attempt=attempt,
+                             differences=differences, error_type=type(error).__name__)
+        else:
+            differences = binding_differences(by_name, after, replacements)
+            if (read_evidence.get("success") is not True
+                    or not isinstance(read_evidence.get("http_status"), int)
+                    or not 200 <= read_evidence["http_status"] < 300):
+                differences = [{"name": "<readback>", "fields": ["unconfirmed"]}]
+            settings_receipt("readback", read_evidence, attempt=attempt,
+                             differences=differences)
+        readbacks.append(read_evidence)
+        if write_confirmed and not differences:
+            return {"state": "verified_clean", "write_performed": True,
+                    "write": evidence, "readback": read_evidence,
+                    "readback_attempts": attempt, "readbacks": readbacks}
+    if not write_confirmed:
+        raise RuntimeError("Settings write unconfirmed; receipts retained; inspect before retry")
+    raise RuntimeError("Settings readback unverified after 3 GETs; receipts retained; no repeated write")
 
 
 STAGING_TEXT_JOB = {"jobId": "bm-stage6-staging-text-01", "kind": "staging-text", "taskId": "14ym01uvyd5"}
@@ -435,3 +494,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
