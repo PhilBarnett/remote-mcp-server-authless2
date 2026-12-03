@@ -324,10 +324,31 @@ export async function readMetaComments(get: Get, config: Pick<Config, "adAccount
 		let target = postId;
 		if (input.action === "facebook_replies") {
 			target = need(input.comment_id, "comment_id");
-			const comment = await get(target, { fields: "id,object{id}" }, token);
-			if (String(comment.id) !== target || String(comment.object?.id) !== postId)
+			// Reel, video and ad-story aliases can expose different object IDs for
+			// the same thread. Establish membership through the already Page-owned
+			// post's comments edge, never through a caller-supplied ID prefix.
+			let found = false,
+				commentAfter: string | undefined;
+			const commentCursors = new Set<string>();
+			for (let i = 0; i < 10; i++) {
+				const body = await get(
+					`${postId}/comments`,
+					{ fields: "id", filter: "toplevel", limit: 50, after: commentAfter },
+					token,
+				);
+				if (rows(body, 50).some((r) => String(r.id) === target)) {
+					found = true;
+					break;
+				}
+				const next = cursor(body);
+				if (!next.has_more || !next.next_after || commentCursors.has(next.next_after))
+					break;
+				commentAfter = next.next_after;
+				commentCursors.add(commentAfter);
+			}
+			if (!found)
 				throw new CommentReadError(
-					"Comment-to-post relationship was not verified; refusing reply read.",
+					"Comment-to-post relationship was not verified within the bounded Page-owned post comments; reply status is unverified. Refusing reply read.",
 				);
 		}
 		const result = await edge(

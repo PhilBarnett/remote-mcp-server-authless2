@@ -182,7 +182,8 @@ test("Facebook replies verify their post relationship", async () => {
 		comment_id: comment,
 	});
 	assert.equal(r.data[0].id, "51");
-	const bad = setup({ 50: { id: comment, object: { id: "11_31" } } });
+	assert.equal(s.calls.find((c) => c.path === `${post}/comments`).token, "SECRET_PAGE_TOKEN");
+	const bad = setup({ "10_30/comments": { data: [{ id: "another-comment" }] } });
 	await assert.rejects(
 		bad.run({
 			action: "facebook_replies",
@@ -192,6 +193,102 @@ test("Facebook replies verify their post relationship", async () => {
 		}),
 		/relationship/,
 	);
+	assert.ok(!bad.calls.some((c) => c.path === "50/comments"));
+});
+test("Facebook replies support Reel aliases and unavailable comment object fields", async () => {
+	for (const metadata of [{ id: comment }, { id: comment, object: { id: "99_88" } }]) {
+		const s = setup({
+			50: metadata,
+			30: { id: "30", from: { id: page } },
+			"30/comments": { data: [{ id: comment }] },
+		});
+		const r = await s.run({
+			action: "facebook_replies",
+			page_id: page,
+			object_id: "30",
+			comment_id: comment,
+		});
+		assert.equal(r.data[0].id, "51");
+		assert.ok(!s.calls.some((c) => c.path === comment));
+	}
+});
+test("Facebook reply membership pagination is independent of the reply cursor", async () => {
+	const s = setup({
+		"10_30/comments": (params) =>
+			params.after === "POST_NEXT"
+				? { data: [{ id: comment }] }
+				: { data: [], paging: { next: "present", cursors: { after: "POST_NEXT" } } },
+	});
+	await s.run({
+		action: "facebook_replies",
+		page_id: page,
+		object_id: post,
+		comment_id: comment,
+		after: "REPLY_NEXT",
+	});
+	const checks = s.calls.filter((c) => c.path === `${post}/comments`);
+	assert.deepEqual(
+		checks.map((c) => c.params.after),
+		[undefined, "POST_NEXT"],
+	);
+	assert.ok(
+		checks.every(
+			(c) =>
+				c.params.limit === 50 && c.params.filter === "toplevel" && c.params.fields === "id",
+		),
+	);
+	assert.equal(s.calls.find((c) => c.path === `${comment}/comments`).params.after, "REPLY_NEXT");
+});
+test("Facebook reply verification rejects cross-page posts before any comment reads", async () => {
+	const s = setup({ "10_30": { id: post, from: { id: "11" } } });
+	await assert.rejects(
+		s.run({ action: "facebook_replies", page_id: page, object_id: post, comment_id: comment }),
+		/does not match/,
+	);
+	assert.ok(!s.calls.some((c) => c.path.endsWith("/comments")));
+});
+test("Facebook reply verification rejects missing, malformed and looping membership pages", async () => {
+	for (const body of [
+		{ data: [] },
+		{ data: null },
+		{ data: [], paging: { next: "present", cursors: { after: "https://evil.test" } } },
+		{ data: [], paging: { next: "present", cursors: { after: "REPEAT" } } },
+	]) {
+		const s = setup({ "10_30/comments": body });
+		await assert.rejects(
+			s.run({
+				action: "facebook_replies",
+				page_id: page,
+				object_id: post,
+				comment_id: comment,
+			}),
+			/relationship|Unexpected Meta list/,
+		);
+		assert.ok(!s.calls.some((c) => c.path === `${comment}/comments`));
+		assert.ok(s.calls.filter((c) => c.path === `${post}/comments`).length <= 2);
+	}
+});
+test("Facebook reply membership scan stops after ten pages", async () => {
+	const s = setup({
+		"10_30/comments": (params) => ({
+			data: [],
+			paging: { next: "present", cursors: { after: String(Number(params.after ?? 0) + 1) } },
+		}),
+	});
+	await assert.rejects(
+		s.run({ action: "facebook_replies", page_id: page, object_id: post, comment_id: comment }),
+		/bounded Page-owned post comments/,
+	);
+	assert.equal(s.calls.filter((c) => c.path === `${post}/comments`).length, 10);
+	assert.ok(!s.calls.some((c) => c.path === `${comment}/comments`));
+});
+test("Facebook reply membership read failures do not unlock the reply edge", async () => {
+	const s = setup({ "10_30/comments": new Error("Unavailable") });
+	await assert.rejects(
+		s.run({ action: "facebook_replies", page_id: page, object_id: post, comment_id: comment }),
+		/Unavailable/,
+	);
+	assert.ok(!s.calls.some((c) => c.path === `${comment}/comments`));
 });
 test("Instagram media retains REELS identity; comment reads bind media to linked professional account", async () => {
 	const s = setup();
