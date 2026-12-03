@@ -1,1 +1,1 @@
-{"action":"cleanup_curtain_readiness","registration":{"job":{"jobId":"bm-stage6-curtain-readiness-03","kind":"curtain-readiness","taskId":"14ym01uvycn"},"opensAt":"2026-12-03T00:25:00.000Z","closesAt":"2026-12-03T01:15:00.000Z"}}
+{"action":"register_staging_text","registration":{"job":{"jobId":"bm-stage6-staging-text-02","kind":"staging-text","taskId":"14ym01uvyd5"},"opensAt":"2026-12-03T10:10:00.000Z","closesAt":"2026-12-03T11:00:00.000Z"}}

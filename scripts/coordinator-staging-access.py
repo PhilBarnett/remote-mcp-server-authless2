@@ -182,6 +182,7 @@ def update_variables(bindings, replacements, token, opener):
 
 
 STAGING_TEXT_JOB = {"jobId": "bm-stage6-staging-text-01", "kind": "staging-text", "taskId": "14ym01uvyd5"}
+STAGING_TEXT_FRESH_JOB = {**STAGING_TEXT_JOB, "jobId": "bm-stage6-staging-text-02"}
 CURTAIN_READINESS_JOB = {
     "jobId": "bm-stage6-curtain-readiness-01",
     "kind": "curtain-readiness",
@@ -206,7 +207,7 @@ def activate_business_assignment(settings, registration, expected_job, token, op
     if len(by_name) != len(bindings) or any(by_name.get(name, {}).get("type") != "plain_text"
             for name in ("SCHEDULED_BUSINESS_ASSIGNMENTS", "ALLOWED_BUSINESS_TASK_IDS")):
         raise RuntimeError("Staging registration binding inventory changed")
-    if expected_job == STAGING_TEXT_JOB and (
+    if expected_job.get("kind") == "staging-text" and (
             service.get("type") != "service" or service.get("entrypoint") != "CoordinatorStagingText"):
         raise RuntimeError("Reviewed staging text service binding is unavailable")
     if expected_job.get("kind") == "curtain-readiness" and any(
@@ -235,6 +236,19 @@ def activate_business_assignment(settings, registration, expected_job, token, op
                 output.get("projection", {}).get("taskId") != expected_job["taskId"] or not output.get("projection", {}).get("commentId"):
             raise RuntimeError("Recovered original job must be verified before the fresh unattended trial")
 
+    if expected_job == STAGING_TEXT_FRESH_JOB:
+        prior_access, prior = read("/workflows/" + WORKFLOW + "/instances/" + STAGING_TEXT_JOB["jobId"], token, opener)
+        output = prior.get("output", {}) if isinstance(prior, dict) else {}
+        evidence = output.get("evidence", {})
+        if not prior_access["success"] or not isinstance(prior, dict) or prior.get("status") != "complete" or \
+                output.get("jobId") != STAGING_TEXT_JOB["jobId"] or output.get("state") != "verified" or \
+                evidence.get("restored") is not True or not evidence.get("originalSha256") or \
+                evidence.get("originalSha256") != evidence.get("restoredSha256") or \
+                output.get("projection", {}).get("taskId") != expected_job["taskId"] or not output.get("projection", {}).get("commentId"):
+            raise RuntimeError("Original staging assignment must be restored and verified before the fresh trial")
+        if by_name.get("CLICKUP_PROJECTION_TOKEN", {}).get("type") != "secret_text":
+            raise RuntimeError("Staging projection secret binding is unavailable")
+
     if datetime.datetime.now(datetime.timezone.utc) >= closes:
         raise RuntimeError("Registered start window has expired")
     result = update_variables(bindings, {
@@ -249,13 +263,18 @@ def activate_staging_text(settings, registration, token, opener):
 
 
 def cleanup_staging_text(settings, instance, registration, token, opener):
+    job = registration["job"]
+    if job not in [STAGING_TEXT_JOB, STAGING_TEXT_FRESH_JOB]:
+        raise RuntimeError("Unexpected staging cleanup assignment")
     output = instance.get("output", {}) if isinstance(instance, dict) else {}
     evidence = output.get("evidence", {})
-    if not isinstance(instance, dict) or instance.get("status") != "complete" or output.get("jobId") != "bm-stage6-staging-text-01" or \
+    if not isinstance(instance, dict) or instance.get("status") != "complete" or output.get("jobId") != job["jobId"] or \
             output.get("state") != "verified" or output.get("taskId") != "14ym01uvyd5" or \
             evidence.get("restored") is not True or not evidence.get("originalSha256") or \
             evidence.get("originalSha256") != evidence.get("restoredSha256"):
         raise RuntimeError("Verified original-content restoration is required before cleanup")
+    if output.get("projection", {}).get("taskId") != job["taskId"] or not output.get("projection", {}).get("commentId"):
+        raise RuntimeError("Verified staging projection is required before cleanup")
     bindings = settings["bindings"]
     by_name = {b["name"]: b for b in bindings}
     current = json.loads(by_name["SCHEDULED_BUSINESS_ASSIGNMENTS"]["text"])
@@ -332,6 +351,8 @@ def main():
         if set(operation) != {"action", "registration"}:
             raise RuntimeError("Invalid staging text activation request")
         expected_job = STAGING_TEXT_JOB
+        if operation["action"] in {"register_staging_text", "inspect_staging_text", "cleanup_staging_text"} and operation["registration"].get("job") == STAGING_TEXT_FRESH_JOB:
+            expected_job = STAGING_TEXT_FRESH_JOB
         if operation["action"] in readiness_actions:
             expected_job = CURTAIN_READINESS_JOB
             if operation["registration"].get("job") == CURTAIN_READINESS_TRIAL_JOB:
