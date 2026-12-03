@@ -1,1 +1,1 @@
-{"action":"inspect_curtain_readiness","registration":{"job":{"jobId":"bm-stage6-curtain-readiness-03","kind":"curtain-readiness","taskId":"14ym01uvycn"},"opensAt":"2026-12-03T00:25:00.000Z","closesAt":"2026-12-03T01:15:00.000Z"}}
+{"action":"cleanup_curtain_readiness","registration":{"job":{"jobId":"bm-stage6-curtain-readiness-03","kind":"curtain-readiness","taskId":"14ym01uvycn"},"opensAt":"2026-12-03T00:25:00.000Z","closesAt":"2026-12-03T01:15:00.000Z"}}
