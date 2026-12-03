@@ -190,6 +190,7 @@ CURTAIN_READINESS_JOB = {
 
 
 CURTAIN_READINESS_TRIAL_JOB = {**CURTAIN_READINESS_JOB, "jobId": "bm-stage6-curtain-readiness-02"}
+CURTAIN_READINESS_FRESH_JOB = {**CURTAIN_READINESS_JOB, "jobId": "bm-stage6-curtain-readiness-03"}
 
 
 def activate_business_assignment(settings, registration, expected_job, token, opener):
@@ -225,6 +226,14 @@ def activate_business_assignment(settings, registration, expected_job, token, op
         if not prior_access["success"] or not isinstance(prior, dict) or prior.get("status") != "complete" or output.get("jobId") != CURTAIN_READINESS_JOB["jobId"] or \
                 output.get("state") != "verified" or output.get("projection", {}).get("taskId") != expected_job["taskId"]:
             raise RuntimeError("Original readiness trial must have a verified completion before the fresh trial")
+
+    if expected_job == CURTAIN_READINESS_FRESH_JOB:
+        prior_access, prior = read("/workflows/" + WORKFLOW + "/instances/" + CURTAIN_READINESS_TRIAL_JOB["jobId"], token, opener)
+        output = prior.get("output", {}) if isinstance(prior, dict) else {}
+        if not prior_access["success"] or not isinstance(prior, dict) or prior.get("status") != "complete" or \
+                output.get("jobId") != CURTAIN_READINESS_TRIAL_JOB["jobId"] or output.get("state") != "verified" or \
+                output.get("projection", {}).get("taskId") != expected_job["taskId"] or not output.get("projection", {}).get("commentId"):
+            raise RuntimeError("Recovered original job must be verified before the fresh unattended trial")
 
     if datetime.datetime.now(datetime.timezone.utc) >= closes:
         raise RuntimeError("Registered start window has expired")
@@ -265,6 +274,8 @@ def recover_curtain_readiness(instance, token, opener, job):
         raise RuntimeError("Original readiness instance is unavailable")
     if instance.get("status") in {"complete", "queued", "running", "waiting"}:
         return {"state": "already_active_or_complete", "restart_performed": False}
+    if job == CURTAIN_READINESS_FRESH_JOB:
+        raise RuntimeError("Fresh unattended trial cannot be manually recovered")
     errors = {
         CURTAIN_READINESS_JOB["jobId"]: ("Missing verified ledger entry", "read-curtain-qa-evidence"),
         CURTAIN_READINESS_TRIAL_JOB["jobId"]: ({"GitHub readiness read failed (403)", "GitHub rate limit persisted after bounded reset wait"}, "read-curtain-pull-request"),
@@ -289,7 +300,7 @@ def recover_curtain_readiness(instance, token, opener, job):
 def cleanup_curtain_readiness(settings, instance, registration, token, opener):
     job = registration["job"]
     output = instance.get("output", {}) if isinstance(instance, dict) else {}
-    if job not in [CURTAIN_READINESS_JOB, CURTAIN_READINESS_TRIAL_JOB] or not isinstance(instance, dict) or \
+    if job not in [CURTAIN_READINESS_JOB, CURTAIN_READINESS_TRIAL_JOB, CURTAIN_READINESS_FRESH_JOB] or not isinstance(instance, dict) or \
             instance.get("status") != "complete" or output.get("jobId") != job["jobId"] or \
             output.get("state") != "verified" or output.get("projection", {}).get("taskId") != job["taskId"] or \
             not output.get("projection", {}).get("commentId"):
@@ -325,6 +336,8 @@ def main():
             expected_job = CURTAIN_READINESS_JOB
             if operation["registration"].get("job") == CURTAIN_READINESS_TRIAL_JOB:
                 expected_job = CURTAIN_READINESS_TRIAL_JOB
+            if operation["registration"].get("job") == CURTAIN_READINESS_FRESH_JOB:
+                expected_job = CURTAIN_READINESS_FRESH_JOB
         if operation["registration"].get("job") != expected_job:
             raise RuntimeError("Unexpected registered staging text assignment")
     elif set(operation) != {"action"} or operation["action"] not in {"inspect", "cleanup_completed_commissioning", "inspect_reconciliation"}:
