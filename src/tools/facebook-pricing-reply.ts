@@ -91,6 +91,17 @@ export async function runFacebookPricingReply(
 	if (typeof comment.message !== "string" || !priceEnquiry(comment.message))
 		return skip("The comment is outside the automatic pricing reply rules.");
 
+	// A zero summary count alone does not verify an empty readable reply thread.
+	// Refuse preview and publication when the independent edge is unavailable,
+	// malformed, populated or advertises another page. Never reserve a write here.
+	try {
+		const replies = await social(input.comment_id + "/comments", { fields: "id", limit: 1 }, pageToken);
+		if (!Array.isArray(replies.data) || replies.data.length !== 0 || replies.paging?.next)
+			return skip("An empty readable reply thread could not be verified.");
+	} catch {
+		return skip("The reply thread could not be read; review before replying.");
+	}
+
 	// Facebook Page posts expose message and videos expose description.
 	const contentField = post.permalink_url?.includes("/reel/") && !input.post_id.includes("_")
 		? "description" : "message";
