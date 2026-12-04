@@ -20,7 +20,7 @@ const replyId = "122200693178604315_1012260561218556";
 const input = { action: "publish", page_id: pageId, post_id: postId, comment_id: commentId };
 const config = { apiVersion: "v25.0", adAccountId: "act_99", accessToken: "ads-token" };
 const comment = {
-	id: commentId, message: "how much for 2mx2m?", comment_count: 0,
+	from: { id: "123456789" }, id: commentId, message: "how much for 2mx2m?", comment_count: 0,
 	can_comment: true, created_time: new Date(Date.now() - 60_000).toISOString(),
 };
 
@@ -115,4 +115,17 @@ test("skips missing permission, mismatched ownership, replies, changed text and 
 		assert.equal((await mock.run()).outcome, "review");
 		assert.equal(mock.writes.length, 0);
 	}
+});
+
+test("refuses unknown, malformed and Page author identities before preview or publication", async () => {
+ for (const from of [undefined, null, {}, { id: "" }, { id: "abc" }, { id: 123 }, { id: pageId }]) {
+  const mock = setup({ found: { ...comment, from } });
+  for (const action of ["preview", "publish"]) {
+   const result = await mock.run(action);
+   assert.equal(result.outcome, "review");
+   assert.equal(result.posted, false);
+  }
+  assert.equal(mock.writes.length, 0);
+  assert.equal(mock.saved(), undefined);
+ }
 });
