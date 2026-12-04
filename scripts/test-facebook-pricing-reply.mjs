@@ -24,7 +24,7 @@ const comment = {
 	can_comment: true, created_time: new Date(Date.now() - 60_000).toISOString(),
 };
 
-function setup({ granted = true, found = comment, latest = found, caption = "Straight Drop Outdoor Blinds", failure = false, owner = pageId } = {}) {
+function setup({ granted = true, found = comment, latest = found, caption = "Straight Drop Outdoor Blinds", failure = false, owner = pageId, replyEdge = { data: [] }, replyReadFailure = false } = {}) {
 	const writes = [];
 	let reserved = false;
 	let saved;
@@ -58,6 +58,10 @@ function setup({ granted = true, found = comment, latest = found, caption = "Str
 		if (path === postId) {
 			return Response.json({ id: postId, from: { id: owner }, permalink_url: "https://www.facebook.com/reel/" + postId + "/", description: caption });
 		}
+		if (path === commentId + "/comments") {
+			if (replyReadFailure) throw new Error("Reply read unavailable");
+			return Response.json(replyEdge);
+		}
 		if (path === commentId) return Response.json(latest);
 		if (path === replyId) {
 			return Response.json({ id: replyId, parent: { id: commentId }, from: { id: pageId }, message: writes[0] });
@@ -68,6 +72,7 @@ function setup({ granted = true, found = comment, latest = found, caption = "Str
 		run: (action = "publish") => runFacebookPricingReply({ ...input, action }, config, "social-token", ledger, fetcher),
 		writes,
 		saved: () => saved,
+		reserved: () => reserved,
 	};
 }
 
@@ -128,4 +133,25 @@ test("refuses unknown, malformed and Page author identities before preview or pu
   assert.equal(mock.writes.length, 0);
   assert.equal(mock.saved(), undefined);
  }
+});
+
+test("requires an independently readable empty reply edge before preview or publication", async () => {
+	for (const options of [
+		{ replyEdge: {} },
+		{ replyEdge: { data: null } },
+		{ replyEdge: { data: {} } },
+		{ replyEdge: { data: [{ id: replyId }] } },
+		{ replyEdge: { data: [], paging: { next: "https://graph.facebook.com/v25.0/" + commentId + "/comments?after=x" } } },
+		{ replyReadFailure: true },
+	]) {
+		const mock = setup(options);
+		for (const action of ["preview", "publish"]) {
+			const result = await mock.run(action);
+			assert.equal(result.outcome, "review");
+			assert.equal(result.posted, false);
+		}
+		assert.equal(mock.writes.length, 0);
+		assert.equal(mock.reserved(), false);
+		assert.equal(mock.saved(), undefined);
+	}
 });
