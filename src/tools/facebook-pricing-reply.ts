@@ -79,7 +79,9 @@ export async function runFacebookPricingReply(
 		if (comment || typeof next !== "string" || !/^[A-Za-z0-9_+=/.-]{1,2048}$/.test(next) || next === after) break;
 		after = next;
 	}
-	if (!comment || comment.parent || comment.from?.id === input.page_id)
+	if (!comment || comment.parent ||
+		typeof comment.from?.id !== "string" || !/^\d{1,30}$/.test(comment.from.id) ||
+		comment.from.id === input.page_id)
 		return skip("A top-level customer comment on the selected post could not be verified.");
 	const age = Date.now() - Date.parse(comment.created_time);
 	if (!Number.isFinite(age) || age < 0 || age > 72 * 60 * 60 * 1000)
