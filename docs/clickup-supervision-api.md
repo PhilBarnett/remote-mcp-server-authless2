@@ -32,6 +32,21 @@ also reads all three originals, the panel and registry. `include_related=true`
 adds baseline build/workstream records; ordinary cycles need not repeat it.
 `task` retrieves one allowlisted task with its full comment history.
 
+`read_report` retrieves only the selected allowlisted panel, portfolio text or
+original description in one GET. It explicitly does not verify authority or
+comment history. Use it for a changed-page concurrency check or a necessary
+external readback, never as a substitute for the initial complete portfolio
+snapshot and current authority review. A successful mutation already includes
+an independent upstream GET readback: do not repeat a full portfolio snapshot
+merely to verify it again. Evidence posting reuses its fresh authority history
+for marker checks, then independently reads the history back after POST.
+
+With the current three-project pagination, a routine unchanged check costs15
+requests for the full snapshot plus1 for preview and3 for panel apply/readback:
+19 standard API requests. Additional business work, changed-authority checks,
+pagination growth and unresolved writes can legitimately add requests. Counts
+are not quotas that justify skipping evidence. No cadence change is required.
+
 Reporting supports exact-fragment `preview_report` and confirmed `apply_report`
 for the fixed panel, portfolio description or three original task summaries.
 Original authority/audit tails cannot be edited. A fresh source hash must match;

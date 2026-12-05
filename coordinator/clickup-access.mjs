@@ -192,6 +192,7 @@ const requestId=id=>{if(typeof id!=='string'||!/^[A-Za-z0-9_-]{8,100}$/.test(id)
 async function admittedForReport(api,id) {
   const t=await readTask(api,id),h=await readComments(api,id),r=await registry(api);
   if(!authority(id,t,h,r).admitted) fail('current_project_authority_unverified');
+  return h;
 }
 export async function executeClickUp(input,env,sql,fetcher=fetch,clock=Date.now) {
   const api=makeApi(env,sql,fetcher,clock); const checkedAt=new Date(clock()).toISOString();
@@ -213,6 +214,10 @@ export async function executeClickUp(input,env,sql,fetcher=fetch,clock=Date.now)
       result={...result,complete:true,read_only:true,write_performed:false};
     } else if(input.action==='task') {
       keys(input,['action','task_id'],['action','task_id']);result={task:await readTask(api,input.task_id),...await readComments(api,input.task_id),read_only:true,write_performed:false};
+    } else if(input.action==='read_report') {
+      keys(input,['action','resource'],['action','resource']);
+      result={resource:input.resource,...await target(api,input.resource),read_only:true,write_performed:false,
+        evidence_scope:'report_content_only',authority_verified:false};
     } else if(input.action==='preview_report') {
       keys(input,['action','resource','expected_sha256','edits'],['action','resource','expected_sha256','edits']);
       const t=await target(api,input.resource);if(t.sha256!==input.expected_sha256)fail('report_source_changed');
@@ -255,8 +260,8 @@ export async function executeClickUp(input,env,sql,fetcher=fetch,clock=Date.now)
       const hash=await digest(input.task_id+'\n'+body);const old=[...sql.exec('SELECT * FROM clickup_access_writes WHERE id=?',input.request_id)][0];
       if(old&&old.digest!==hash)fail('request_id_conflict');
       if(old?.result)return {schema:1,source:'clickup_standard_api',...JSON.parse(old.result),write_performed:false,reused:true,checkedAt,api_requests:api.requests};
-      await admittedForReport(api,input.task_id);
-      const history=await readComments(api,input.task_id);const existing=history.comments.filter(c=>c.comment_text.split('\n',1)[0]==='COORDINATOR EVIDENCE '+input.request_id);
+      const history=await admittedForReport(api,input.task_id);
+      const existing=history.comments.filter(c=>c.comment_text.split('\n',1)[0]==='COORDINATOR EVIDENCE '+input.request_id);
       if(existing.length>1||existing.some(c=>c.comment_text!==body))fail('evidence_conflict');
       if(!existing.length) {
         if(old)fail('uncertain_comment_requires_reconciliation');

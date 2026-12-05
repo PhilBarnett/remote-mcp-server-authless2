@@ -39,6 +39,8 @@ try {
   for(const r of results){assert.equal(r.complete,true);assert.equal(r.source,'clickup_standard_api');assert.equal(r.api_requests,2);assert.equal(r.heartbeat.comments[0].id,'1300310000703845');assert.ok(!JSON.stringify(r).includes('private-api-'));}
   assert.equal((await call({action:'task',task_id:'9258'})).condition,'task_not_allowlisted');
   assert.equal(trace.length,4);
+  const targeted=await call({action:'read_report',resource:{kind:'panel'}});
+  assert.equal(targeted.text,panel);assert.equal(targeted.api_requests,1);assert.equal(targeted.authority_verified,false);
   const sha=async text=>[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text)))].map(b=>b.toString(16).padStart(2,'0')).join('');
   const preview=await call({action:'preview_report',resource:{kind:'panel'},expected_sha256:await sha(panel),edits:[{find:'Old result',replace:'api_report verified'}]});
   const first=await call({action:'apply_report',plan_sha256:preview.plan_sha256,request_id:'runtime_empty_ack',confirmation:'CONFIRM CLICKUP COORDINATOR REPORT'});

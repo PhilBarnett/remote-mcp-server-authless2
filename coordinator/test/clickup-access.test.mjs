@@ -42,6 +42,27 @@ function fixture() {
 }
 const edits=[{find:'Old result',replace:'Verified useful result'}];
 const confirm='CONFIRM CLICKUP COORDINATOR REPORT';
+test('targeted report read makes exactly one GET and never claims current project authority',async()=>{
+  for(const resource of [{kind:'panel'},{kind:'portfolio'},{kind:'task',task_id:'14ym01uz18p'}]){
+    const f=fixture(),r=await f.run({action:'read_report',resource});
+    assert.equal(r.read_only,true);assert.equal(r.write_performed,false);assert.equal(r.api_requests,1);
+    assert.equal(r.authority_verified,false);assert.equal(r.evidence_scope,'report_content_only');
+    assert.equal(r.sha256,await digest(r.text));assert.equal(f.trace[0].method,'GET');
+  }
+  const f=fixture();for(const input of [{action:'read_report',resource:{kind:'task',task_id:'9258'}},{action:'read_report',resource:{kind:'panel'},scope:'portfolio'}])assert.equal((await f.run(input)).state,'blocked');
+  assert.equal(f.trace.length,0);
+});
+test('evidence reuses the same fresh authority history before POST and independently reads back once',async()=>{
+  const f=fixture();const id='14ym01uz18p';
+  for(let n=0;n<30;n++)f.histories[id].unshift({id:String(n),date:String(1000+n),comment_text:'Prior evidence',reply_count:0});
+  const r=await f.run({action:'evidence',task_id:id,request_id:'efficient_evidence_1',confirmation:confirm,comment_text:'Useful result'});
+  assert.equal(r.verified,true);assert.equal(r.api_requests,7);
+  assert.equal(f.trace.filter(c=>c.method==='GET'&&new URL(c.url).pathname.endsWith('/comment')).length,4);
+  assert.equal(f.trace.filter(c=>c.method==='POST').length,1);assert.equal(f.trace.at(-1).method,'GET');
+  const g=fixture();g.missingMember=true;
+  assert.equal((await g.run({action:'evidence',task_id:id,request_id:'efficient_evidence_2',confirmation:confirm,comment_text:'Useful result'})).condition,'current_project_authority_unverified');
+  assert.ok(g.trace.every(c=>c.method==='GET'));
+});
 test('portfolio reads complete descriptions, old-page authority and threaded comments with one scoped call',async()=>{
   const f=fixture();for(let n=1;n<=30;n++)f.histories['14ym01uvycx'].unshift({id:String(n),date:String(n+100),comment_text:'Evidence '+n,reply_count:n===1?1:0});
   const r=await f.run({action:'snapshot',scope:'portfolio',include_related:true});
