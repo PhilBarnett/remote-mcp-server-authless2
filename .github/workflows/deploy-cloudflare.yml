@@ -69,6 +69,9 @@ jobs:
       - name: Test authenticated curtain GitHub read
         run: node --experimental-strip-types --test scripts/test-curtain-github-read.mjs
 
+      - name: Test scoped ClickUp API and private coordinator RPC
+        run: node --test coordinator/test/clickup-access.test.mjs && node scripts/test-clickup-coordinator-runtime.mjs
+
       - name: Enforce MCP tool ceiling
         run: npm run audit:mcp-tools -- --max 103
 
