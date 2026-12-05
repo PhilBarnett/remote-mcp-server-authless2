@@ -64,7 +64,7 @@ jobs:
         run: npm run test:mcp-auth
 
       - name: Test scoped ClickUp API and private coordinator RPC
-        run: node --test coordinator/test/clickup-access.test.mjs && node scripts/test-clickup-coordinator-runtime.mjs
+        run: node --test coordinator/test/clickup-access.test.mjs && node --experimental-strip-types --test scripts/test-clickup-coordinator-tool.mjs && node scripts/test-clickup-coordinator-runtime.mjs
 
       - name: Test Meta account spending-limit guards
         run: node --test scripts/test-meta-spend-limit.mjs
@@ -91,4 +91,4 @@ jobs:
         run: npm run test:vimeo
 
       - name: Enforce MCP tool ceiling
-        run: npm run audit:mcp-tools -- --max 103
+        run: npm run audit:mcp-tools -- --max 104

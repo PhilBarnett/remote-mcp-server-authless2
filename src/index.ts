@@ -2,6 +2,7 @@ import { readCurtainGithubPullRequest } from "./tools/curtain-github-read";
 import { stagingMediaDiagnostics, stagingMediaMatches } from "./tools/staging-media-matches";
 import { googleExactBudgetSchema, prepareExactBudget, verifyExactBudget } from "./tools/google-budget-controls";
 import { idempiereDbSchema, readIdempiereDb, type DbEnv } from "./tools/idempiere-db";
+import { clickupCoordinatorSchema, runClickUpCoordinator, type ClickUpCoordinatorEnv } from "./tools/clickup-coordinator";
 import { googleBudgetDiagnostics } from "./tools/google-budget-diagnostics";
 import { metaCommentsSchema, createCommentReader, readMetaComments } from "./tools/meta-comments";
 import { metaSpendLimitSchema, manageMetaSpendLimit } from "./tools/meta-spend-limit";
@@ -5072,6 +5073,15 @@ function createServer() {
 	const server = new McpServer({
 		name: "Blindmotion WooCommerce",
 		version: "2.0.0",
+	});
+
+	server.registerTool("manage_clickup_coordinator", {
+		description: "Scoped standard ClickUp API access through the existing private coordinator, independent of the official ClickUp MCP daily quota. snapshot requires scope portfolio or heartbeat and returns current full paginated comments/replies; include_related is for missing or changed baselines only. task reads one allowlisted original/related record. preview_report requires resource, current expected_sha256 and exact find/replace edits; apply_report requires returned plan_sha256, unique request_id and confirmation. evidence posts a bounded original-task audit comment with durable deduplication. Writes require confirmation CONFIRM CLICKUP COORDINATOR REPORT, preserve authority history and independently read back. No arbitrary tasks/URLs, credentials, native jobs, product or ERP actions. Inspect free-text revocations and current authority before business work.",
+		inputSchema: clickupCoordinatorSchema,
+		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+	}, async (args) => {
+		try { return toolResult(await runClickUpCoordinator(args, env as unknown as ClickUpCoordinatorEnv)); }
+		catch (error) { return toolError(error); }
 	});
 
 	server.registerTool("read_idempiere_database", {
