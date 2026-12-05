@@ -42,6 +42,23 @@ The service independently reads each actual write back. Plan lifetime is one hou
 durable reservation. It cannot post worker receipts/heartbeats or staff/customer
 messages. Unknown acknowledgements reconcile by reads; no automatic write replay.
 
+Mutation success bodies are acknowledgements only: empty or non-JSON 2xx bodies
+are accepted only as a signal to perform the mandatory independent GET. They
+never establish a verified report or comment. Reads still require valid JSON.
+Reports retain the raw pre-write hash lock and return actual/expected hashes.
+Post-write comparison additionally permits a single backslash before an
+intraword underscore in plain prose; code, links, URLs, HTML, other Markdown,
+whitespace and the entire historical/audit tail remain exact. The earlier panel
+snapshot is protected in full. Unexpected differences block verification.
+
+A reserved write can be reconciled by GET after its one-hour plan expiry, without
+another PUT. Expiry still blocks every unreserved mutation. Legacy plans without
+the new readback fingerprint require exact equality; the first live failed
+request `supervisor_panel_20261206T165243Z_api_v1` remains reserved for manual
+audit reconciliation, never a new-ID replay. These response-shape tests are
+simulated regressions, not evidence of the original live acknowledgement's
+unexposed HTTP status/body or acceptance of this unreleased repair.
+
 A dedicated Durable Object serialises access, persists reservations and limits
 this service to60 upstream API calls per minute, leaving headroom under ClickUp's
 100/minute Business token allowance. Upstream429 responses persist a cooldown.

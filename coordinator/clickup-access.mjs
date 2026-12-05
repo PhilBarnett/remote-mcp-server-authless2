@@ -42,7 +42,7 @@ function makeApi(env,sql,fetcher,clock) {
   let requests=0,sourceDate=null;
   return {
     get requests(){return requests;}, get sourceDate(){return sourceDate;},
-    async call(path,method='GET',body) {
+    async call(path,method='GET',body,{acknowledgementOnly=false}={}) {
       if(!path.startsWith('/api/v2/')&&!path.startsWith('/api/v3/')) fail('invalid_api_path');
       const token=method==='GET'?env.CLICKUP_READ_TOKEN:env.CLICKUP_PROJECTION_TOKEN;
       if(!token) fail(method==='GET'?'read_credential_unavailable':'report_credential_unavailable');
@@ -61,6 +61,9 @@ function makeApi(env,sql,fetcher,clock) {
       }
       if(!response.ok) fail('api_http_'+response.status);
       const date=response.headers.get('Date'); if(date&&Number.isFinite(Date.parse(date))) sourceDate=new Date(date).toISOString();
+      // Mutation bodies are acknowledgements, never evidence of persisted content.
+      // ClickUp can return an empty/non-JSON success; the caller must GET readback.
+      if(acknowledgementOnly&&method!=='GET') return null;
       const raw=await response.text(); if(encoder.encode(raw).length>MAX_BYTES) fail('api_response_too_large');
       try { return JSON.parse(raw); } catch { fail('api_invalid_json'); }
     }
@@ -141,13 +144,42 @@ async function target(api,ref) {
   if(ref.kind==='portfolio') {const r=await api.call('/api/v2/list/'+PORTFOLIO);if(String(r?.id)!==PORTFOLIO||typeof r?.content!=='string')fail('list_identity_mismatch');return {text:r.content,sha256:await digest(r.content),path:'/api/v2/list/'+PORTFOLIO,bodyKey:'content'};}
   fail('invalid_target');
 }
-export function patched(before,ref,edits) {
-  if(!Array.isArray(edits)||!edits.length||edits.length>8) fail('invalid_patch');
+function reportBoundary(before,ref) {
   // Exact fragments in current summaries only. The original audit/evidence tail
   // is never replaceable by this reporting capability.
-  const boundaries=ref.kind==='panel'?['## Authority and configuration audit']:ref.kind==='portfolio'?['PREVIOUS CHECKS / AUDIT — retained:']:['## Authority and finish line','## Acceptance and authority','## Commissioning acceptance and authority'];
+  const boundaries=ref.kind==='panel'?['## Earlier control panel snapshot','## Authority and configuration audit']:ref.kind==='portfolio'?['PREVIOUS CHECKS / AUDIT — retained:']:['## Authority and finish line','## Acceptance and authority','## Commissioning acceptance and authority'];
   const boundary=boundaries.map(b=>before.indexOf(b)).filter(i=>i>=0).sort((a,b)=>a-b)[0];
   if(boundary===undefined) fail('report_boundary_unavailable');
+  return boundary;
+}
+async function readbackDigest(value,ref) {
+  const boundary=reportBoundary(value,ref);
+  // Only a single escaped underscore BETWEEN ASCII letters/digits is equivalent:
+  // CommonMark treats these intraword underscores literally. Never normalise
+  // emphasis, links, code, whitespace, double backslashes or the protected tail.
+  let fence=null;
+  const prefix=value.slice(0,boundary).split('\n').map(line=>{
+    const marker=/^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if(marker) {
+      if(!fence)fence=marker;
+      else if(marker[0]===fence[0]&&marker.length>=fence.length&&/^ {0,3}(?:`+|~+)\s*$/.test(line))fence=null;
+      return line;
+    }
+    // Conservatively leave entire code/link/HTML/URL-bearing lines exact.
+    if(fence||/^(?: {4}|\t)/.test(line)||/[`\[\]<>]/.test(line)||/(?:https?:\/\/|www\.)/i.test(line))return line;
+    return line.replace(/(?<=[A-Za-z0-9])\\_(?=[A-Za-z0-9])/g,'_');
+  }).join('\n');
+  return digest(prefix+value.slice(boundary));
+}
+async function reportMatches(readback,plan) {
+  if(readback.sha256===plan.after_sha256) return true;
+  // Old plans did not retain this fingerprint; fail closed for those reservations.
+  return !!plan.after_readback_sha256 &&
+    await readbackDigest(readback.text,plan.resource)===plan.after_readback_sha256;
+}
+export function patched(before,ref,edits) {
+  if(!Array.isArray(edits)||!edits.length||edits.length>8) fail('invalid_patch');
+  const boundary=reportBoundary(before,ref);
   let prefix=before.slice(0,boundary);const tail=before.slice(boundary);
   for(const edit of edits) {
     keys(edit,['find','replace'],['find','replace']);text(edit.find,10000);text(edit.replace,16000);
@@ -185,31 +217,36 @@ export async function executeClickUp(input,env,sql,fetcher=fetch,clock=Date.now)
       keys(input,['action','resource','expected_sha256','edits'],['action','resource','expected_sha256','edits']);
       const t=await target(api,input.resource);if(t.sha256!==input.expected_sha256)fail('report_source_changed');
       const after=patched(t.text,input.resource,input.edits);
-      const plan={resource:input.resource,before_sha256:t.sha256,after_sha256:await digest(after),edits:input.edits};
+      const plan={resource:input.resource,before_sha256:t.sha256,after_sha256:await digest(after),after_readback_sha256:await readbackDigest(after,input.resource),edits:input.edits};
       const hash=await digest(JSON.stringify(plan));sql.exec('INSERT INTO clickup_access_plans VALUES (?,?,?) ON CONFLICT(id) DO NOTHING',hash,JSON.stringify(plan),clock());
       result={state:'preview',plan_sha256:hash,...plan,changed:after!==t.text,write_performed:false};
     } else if(input.action==='apply_report') {
       keys(input,['action','plan_sha256','request_id','confirmation'],['action','plan_sha256','request_id','confirmation']);
       if(input.confirmation!==CONFIRM)fail('confirmation_required');requestId(input.request_id);
       const stored=[...sql.exec('SELECT * FROM clickup_access_plans WHERE id=?',String(input.plan_sha256))][0];
-      if(!stored||clock()-stored.created>3600000)fail('report_plan_expired_or_missing');
+      if(!stored)fail('report_plan_expired_or_missing');
       const plan=JSON.parse(stored.payload),hash=await digest(JSON.stringify(plan));if(hash!==input.plan_sha256)fail('report_plan_conflict');
       const old=[...sql.exec('SELECT * FROM clickup_access_writes WHERE id=?',input.request_id)][0];
       if(old&&old.digest!==hash)fail('request_id_conflict');
       if(old?.result) return {schema:1,source:'clickup_standard_api',...JSON.parse(old.result),write_performed:false,reused:true,checkedAt,api_requests:api.requests};
+      // Expiry forbids a new PUT, but cannot prevent read-only reconciliation of
+      // an already reserved write whose acknowledgement was lost.
+      if(!old&&clock()-stored.created>3600000)fail('report_plan_expired_or_missing');
       if(plan.resource.kind==='task')await admittedForReport(api,plan.resource.task_id);
       const t=await target(api,plan.resource);
-      if(old) {if(t.sha256!==plan.after_sha256)fail('uncertain_report_requires_reconciliation');}
+      if(old) {if(!await reportMatches(t,plan))fail('uncertain_report_requires_reconciliation');}
       else {
         if(t.sha256!==plan.before_sha256)fail('report_source_changed');
         const after=patched(t.text,plan.resource,plan.edits);if(await digest(after)!==plan.after_sha256)fail('report_plan_conflict');
         if(after===t.text)return {schema:1,state:'unchanged',checkedAt,write_performed:false,api_requests:api.requests};
         // Reserve BEFORE PUT. An unknown acknowledgement is only reconciled by GET.
         sql.exec('INSERT INTO clickup_access_writes VALUES (?,?,?,NULL)',input.request_id,hash,JSON.stringify(plan));
-        await api.call(t.path,'PUT',{[t.bodyKey]:after,...(plan.resource.kind==='panel'?{content_format:'text/md',content_edit_mode:'replace'}:{})});
+        await api.call(t.path,'PUT',{[t.bodyKey]:after,...(plan.resource.kind==='panel'?{content_format:'text/md',content_edit_mode:'replace'}:{})},{acknowledgementOnly:true});
       }
-      const readback=await target(api,plan.resource);if(readback.sha256!==plan.after_sha256)fail('report_readback_unverified');
-      result={state:'verified',resource:plan.resource,sha256:readback.sha256,write_performed:true,verified:true,request_id:input.request_id};
+      const readback=old?t:await target(api,plan.resource);if(!await reportMatches(readback,plan))fail('report_readback_unverified');
+      result={state:'verified',resource:plan.resource,sha256:readback.sha256,expected_sha256:plan.after_sha256,
+        readback_equivalence:readback.sha256===plan.after_sha256?'exact':'literal_inword_underscore_escaping_v1',
+        write_performed:!old,reconciled:!!old,verified:true,request_id:input.request_id};
       sql.exec('UPDATE clickup_access_writes SET result=? WHERE id=?',JSON.stringify(result),input.request_id);
     } else if(input.action==='evidence') {
       keys(input,['action','task_id','request_id','confirmation','comment_text'],['action','task_id','request_id','confirmation','comment_text']);
@@ -224,7 +261,7 @@ export async function executeClickUp(input,env,sql,fetcher=fetch,clock=Date.now)
       if(!existing.length) {
         if(old)fail('uncertain_comment_requires_reconciliation');
         sql.exec('INSERT INTO clickup_access_writes VALUES (?,?,?,NULL)',input.request_id,hash,JSON.stringify({task_id:input.task_id,body}));
-        await api.call('/api/v2/task/'+input.task_id+'/comment','POST',{comment_text:body,notify_all:false});
+        await api.call('/api/v2/task/'+input.task_id+'/comment','POST',{comment_text:body,notify_all:false},{acknowledgementOnly:true});
       }
       const rb=(await readComments(api,input.task_id)).comments.filter(c=>c.comment_text===body);
       if(rb.length!==1)fail('comment_readback_unverified');
