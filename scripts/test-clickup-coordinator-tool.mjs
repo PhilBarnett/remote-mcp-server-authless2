@@ -1,0 +1,31 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { runClickUpCoordinator } from '../src/tools/clickup-coordinator.ts';
+
+test('invalid action combinations and out-of-scope targets never reach the private service',async()=>{
+  let calls=0;const env={CLICKUP_COORDINATOR:{execute:async()=>{calls++;}}};
+  for(const input of [
+    {action:'snapshot'}, {action:'snapshot',scope:'heartbeat',task_id:'14ym01uvycx'},
+    {action:'task',task_id:'9258'}, {action:'task',task_id:'14ym01uvycx',url:'https://untrusted.invalid'},
+    {action:'apply_report',plan_sha256:'a'.repeat(64),request_id:'test-request'},
+    {action:'evidence',task_id:'14ym01uz1g4',comment_text:'Do not change heartbeat',request_id:'test-request',confirmation:'CONFIRM CLICKUP COORDINATOR REPORT'},
+  ]) await assert.rejects(runClickUpCoordinator(input,env));
+  assert.equal(calls,0);
+});
+
+test('service absence and RPC errors are explicit without exposing transport details',async()=>{
+  await assert.rejects(runClickUpCoordinator({action:'snapshot',scope:'portfolio'},{}),/unavailable; no API request/);
+  const env={CLICKUP_COORDINATOR:{execute:async()=>{throw new Error('private transport secret');}}};
+  await assert.rejects(runClickUpCoordinator({action:'snapshot',scope:'heartbeat'},env),error=>{
+    assert.match(error.message,/reconcile any reserved write/);assert.ok(!error.message.includes('secret'));return true;
+  });
+});
+
+test('complete or blocked API results retain their exact evidence rather than inventing success',async()=>{
+  const requests=[];let result={complete:false,state:'blocked',condition:'api_rate_limited',retry_after_seconds:60};
+  const env={CLICKUP_COORDINATOR:{execute:async input=>{requests.push(input);return result;}}};
+  assert.deepEqual(await runClickUpCoordinator({action:'snapshot',scope:'portfolio'},env),result);
+  result={complete:true,read_only:true,api_requests:2,heartbeat:{comments:[]}};
+  assert.deepEqual(await runClickUpCoordinator({action:'snapshot',scope:'heartbeat'},env),result);
+  assert.deepEqual(requests,[{action:'snapshot',scope:'portfolio'},{action:'snapshot',scope:'heartbeat'}]);
+});

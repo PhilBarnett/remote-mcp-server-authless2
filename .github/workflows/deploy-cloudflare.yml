@@ -70,10 +70,10 @@ jobs:
         run: node --experimental-strip-types --test scripts/test-curtain-github-read.mjs
 
       - name: Test scoped ClickUp API and private coordinator RPC
-        run: node --test coordinator/test/clickup-access.test.mjs && node scripts/test-clickup-coordinator-runtime.mjs
+        run: node --test coordinator/test/clickup-access.test.mjs && node --experimental-strip-types --test scripts/test-clickup-coordinator-tool.mjs && node scripts/test-clickup-coordinator-runtime.mjs
 
       - name: Enforce MCP tool ceiling
-        run: npm run audit:mcp-tools -- --max 103
+        run: npm run audit:mcp-tools -- --max 104
 
       - name: Deploy Worker
         uses: cloudflare/wrangler-action@v3

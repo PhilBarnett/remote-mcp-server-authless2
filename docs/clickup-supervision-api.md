@@ -51,3 +51,9 @@ not presented as empty history, healthy heartbeat or project progress.
 
 Tests use the actual module with SQLite plus native workerd RPC/DO transport and
 simulated ClickUp responses. They are not live ClickUp acceptance.
+
+The authenticated `manage_clickup_coordinator` tool uses the existing
+`business:manage` OAuth gate. Its `CLICKUP_COORDINATOR` named service binding
+targets the already-deployed private entrypoint. No public ClickUp proxy or new
+credential is introduced. The tool validates action-specific fields before RPC;
+the private service independently validates scope and reporting guards.

@@ -63,7 +63,16 @@ const runtimeOptions = {
 		return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
 	},
 };
-const mf = new runtime.Miniflare(runtime.convertV4MiniflareOptions ? runtime.convertV4MiniflareOptions(runtimeOptions) : runtimeOptions);
+const combinedOptions = { workers: [{ name: "mcp", ...runtimeOptions,
+ serviceBindings: { CLICKUP_COORDINATOR: { name: "clickup-fixture", entrypoint: "ClickUpFixture" } },
+}, { name: "clickup-fixture", modules: true, compatibilityDate: "2026-07-02",
+ script: `import {WorkerEntrypoint} from "cloudflare:workers";
+ export class ClickUpFixture extends WorkerEntrypoint { async execute(input) {
+  if(input.action !== "snapshot" || input.scope !== "heartbeat") throw new Error("Unexpected fixture request");
+  return {source:"clickup_standard_api",complete:true,scope:input.scope,api_requests:2,read_only:true,write_performed:false};
+ } } export default {fetch(){return new Response(null,{status:404});}};`,
+}] };
+const mf = new runtime.Miniflare(runtime.convertV4MiniflareOptions ? runtime.convertV4MiniflareOptions(combinedOptions) : combinedOptions);
 const call = (path, options) => mf.dispatchFetch(origin + path, options);
 const formPost = (path, form, headers = {}) => call(path, {
 	method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", ...headers },
@@ -132,10 +141,17 @@ try {
 	assert.ok(toolsText.includes("set_staging_product_publication_guarded"));
 	const decode = text => JSON.parse(text.startsWith("event:") ? text.split("\n").find(line => line.startsWith("data: ")).slice(6) : text);
 	const listedTools = decode(toolsText).result.tools;
-	assert.equal(listedTools.length, 109);
-	assert.equal(new Set(listedTools.map(tool => tool.name )).size, 109);
+	assert.equal(listedTools.length, 110);
+	assert.equal(new Set(listedTools.map(tool => tool.name )).size, 110);
 	assert.equal(listedTools.find(tool => tool.name === "read_idempiere_database").annotations.readOnlyHint, true);
-	const dbDisabled = decode(await (await rpc(token.access_token, "tools/call", { name: "read_idempiere_database", arguments: { action: "status" } })).text()).result;
+	const clickup = listedTools.find(tool => tool.name === "manage_clickup_coordinator");
+ assert.ok(clickup.inputSchema.properties.action.enum.includes("preview_report"));
+ assert.equal(clickup.annotations.readOnlyHint, false);
+ const clickupRead = decode(await (await rpc(token.access_token, "tools/call", {name:"manage_clickup_coordinator",arguments:{action:"snapshot",scope:"heartbeat"}})).text()).result;
+ assert.equal(JSON.parse(clickupRead.content[0].text).complete, true);
+ const clickupInvalid = decode(await (await rpc(token.access_token, "tools/call", {name:"manage_clickup_coordinator",arguments:{action:"snapshot",scope:"heartbeat",task_id:"14ym01uvycx"}})).text()).result;
+ assert.equal(clickupInvalid.isError, true);
+ const dbDisabled = decode(await (await rpc(token.access_token, "tools/call", { name: "read_idempiere_database", arguments: { action: "status" } })).text()).result;
 	assert.equal(dbDisabled.isError, true);
 	assert.match(dbDisabled.content[0].text, /database reader is disabled/);
 	assert.ok(listedTools.find(tool => tool.name === "manage_equinox").inputSchema.properties.action.enum.includes("pricing_details"));
