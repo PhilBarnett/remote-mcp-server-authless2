@@ -1,0 +1,241 @@
+// Private service only. Credentials remain in the existing coordinator Worker.
+export const WORKSPACE = '9016758202';
+export const PORTFOLIO = '1300310000015173';
+export const PANEL = '/api/v3/workspaces/'+WORKSPACE+'/docs/8cq1kxu-1696/pages/8cq1kxu-436';
+export const PROJECTS = Object.freeze({
+  '14ym01uvycx': {code:'META-01', authority:'1300310000738590', home:'1300310000013302'},
+  '14ym01ujz0n': {code:'TOTALBLOCK-02', authority:'1300310000741656', home:'1300310000004493'},
+  '14ym01uz18p': {code:'PREMIUM-03', authority:'1300310000749895', home:'1300310000007606'},
+});
+const READ_TASKS = new Set([...Object.keys(PROJECTS),'14ym01uz18n','14ym01uz18q','14ym01ukupm','14ym01v0mg7','14ym01uz1g4']);
+const CONFIRM = 'CONFIRM CLICKUP COORDINATOR REPORT';
+const MAX_BYTES = 1_500_000;
+const encoder = new TextEncoder();
+export class AccessError extends Error {
+  constructor(condition, retryAfter = 0) { super(condition); this.condition=condition; this.retryAfter=retryAfter; }
+}
+const fail = condition => { throw new AccessError(condition); };
+const object = value => value && typeof value==='object' && !Array.isArray(value);
+function keys(value, allowed, required=[]) {
+  if(!object(value)||Object.keys(value).some(k=>!allowed.includes(k))||required.some(k=>!Object.hasOwn(value,k))) fail('invalid_request');
+}
+function text(value,max=10000) { if(typeof value!=='string'||!value||encoder.encode(value).length>max) fail('invalid_text'); return value; }
+export async function digest(value) {
+  return [...new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(value)))].map(b=>b.toString(16).padStart(2,'0')).join('');
+}
+export function initClickUp(sql) {
+  sql.exec('CREATE TABLE IF NOT EXISTS clickup_access_plans (id TEXT PRIMARY KEY, payload TEXT NOT NULL, created INTEGER NOT NULL)');
+  sql.exec('CREATE TABLE IF NOT EXISTS clickup_access_writes (id TEXT PRIMARY KEY, digest TEXT NOT NULL, payload TEXT NOT NULL, result TEXT)');
+  sql.exec('CREATE TABLE IF NOT EXISTS clickup_access_budget (at INTEGER NOT NULL)');
+  sql.exec('CREATE TABLE IF NOT EXISTS clickup_access_cooldown (id INTEGER PRIMARY KEY CHECK(id=1), until_ms INTEGER NOT NULL)');
+}
+function reserveRequest(sql,now) {
+  const pause=[...sql.exec('SELECT until_ms FROM clickup_access_cooldown WHERE id=1')][0];
+  if(pause?.until_ms>now) throw new AccessError('api_rate_limited',Math.ceil((pause.until_ms-now)/1000));
+  sql.exec('DELETE FROM clickup_access_budget WHERE at<=?',now-60000);
+  const b=[...sql.exec('SELECT COUNT(*) AS n, MIN(at) AS oldest FROM clickup_access_budget')][0];
+  // Leave room for the existing heartbeat and other uses of the same API token.
+  if(b.n>=60) throw new AccessError('api_request_budget',Math.max(1,Math.ceil((b.oldest+60000-now)/1000)));
+  sql.exec('INSERT INTO clickup_access_budget VALUES (?)',now);
+}
+function makeApi(env,sql,fetcher,clock) {
+  let requests=0,sourceDate=null;
+  return {
+    get requests(){return requests;}, get sourceDate(){return sourceDate;},
+    async call(path,method='GET',body) {
+      if(!path.startsWith('/api/v2/')&&!path.startsWith('/api/v3/')) fail('invalid_api_path');
+      const token=method==='GET'?env.CLICKUP_READ_TOKEN:env.CLICKUP_PROJECTION_TOKEN;
+      if(!token) fail(method==='GET'?'read_credential_unavailable':'report_credential_unavailable');
+      reserveRequest(sql,clock()); requests++;
+      let response;
+      try { response=await fetcher('https://api.clickup.com'+path,{method,redirect:'manual',signal:AbortSignal.timeout(12000),
+        headers:{Authorization:token,Accept:'application/json','Cache-Control':'no-cache, no-store',...(body?{'Content-Type':'application/json'}:{})},
+        ...(body?{body:JSON.stringify(body)}:{})}); }
+      catch { fail(method==='GET'?'api_read_unavailable':'write_acknowledgement_unknown'); }
+      if(response.status===429) {
+        const seconds=Number(response.headers.get('Retry-After'));
+        const reset=Number(response.headers.get('X-RateLimit-Reset'));
+        const wait=Number.isFinite(seconds)&&seconds>0?Math.ceil(seconds):Number.isFinite(reset)&&reset*1000>clock()?Math.ceil((reset*1000-clock())/1000):60;
+        sql.exec('INSERT INTO clickup_access_cooldown VALUES (1,?) ON CONFLICT(id) DO UPDATE SET until_ms=excluded.until_ms',clock()+wait*1000);
+        throw new AccessError('api_rate_limited',wait);
+      }
+      if(!response.ok) fail('api_http_'+response.status);
+      const date=response.headers.get('Date'); if(date&&Number.isFinite(Date.parse(date))) sourceDate=new Date(date).toISOString();
+      const raw=await response.text(); if(encoder.encode(raw).length>MAX_BYTES) fail('api_response_too_large');
+      try { return JSON.parse(raw); } catch { fail('api_invalid_json'); }
+    }
+  };
+}
+function taskShape(task,id) {
+  if(!object(task)||String(task.id)!==id||typeof task.name!=='string'||!object(task.list)||!task.list.id) fail('task_identity_unverified');
+  const home=PROJECTS[id]?.home;
+  if(home&&String(task.list.id)!==home) fail('original_home_mismatch');
+  const description=task.markdown_description??task.description;
+  if(typeof description!=='string') fail('task_description_unavailable');
+  return {id,name:task.name,description,status:task.status,archived:task.archived===true,home_list_id:String(task.list.id),date_updated:task.date_updated??null,url:'https://app.clickup.com/t/'+id};
+}
+async function readTask(api,id) {
+  if(!READ_TASKS.has(id)) fail('task_not_allowlisted');
+  const task=taskShape(await api.call('/api/v2/task/'+id+'?include_markdown_description=true'),id);
+  return {...task,sha256:await digest(task.description)};
+}
+async function commentPages(api,path) {
+  const all=[],seen=new Set(); let query='';
+  for(let page=0;page<20;page++) {
+    const r=await api.call(path+query); if(!Array.isArray(r?.comments)) fail('comments_incomplete');
+    for(const c of r.comments) {
+      if(!c?.id||!/^\d+$/.test(String(c.date))||typeof c.comment_text!=='string'||seen.has(String(c.id))) fail('comment_pagination_conflict');
+      seen.add(String(c.id));
+      // Do not return user emails, avatars, reactions or unrelated attachment URLs.
+      if(!Number.isSafeInteger(c.reply_count)||c.reply_count<0)fail('reply_count_unverified');
+      all.push({id:String(c.id),date:String(c.date),comment_text:c.comment_text,reply_count:c.reply_count,
+        user:c.user?{id:c.user.id,username:c.user.username??null}:null,resolved:c.resolved??false});
+    }
+    if(r.comments.length<25) return all;
+    const last=r.comments.at(-1); query='?start='+encodeURIComponent(last.date)+'&start_id='+encodeURIComponent(last.id);
+  }
+  fail('comment_page_budget_exhausted');
+}
+async function readComments(api,id) {
+  if(!READ_TASKS.has(id)) fail('task_not_allowlisted');
+  const comments=await commentPages(api,'/api/v2/task/'+id+'/comment'); const replies={};
+  for(const c of comments) {
+    if(!Number.isSafeInteger(c.reply_count)||c.reply_count<0) fail('reply_count_unverified');
+    if(c.reply_count) {
+      replies[c.id]=await commentPages(api,'/api/v2/comment/'+c.id+'/reply');
+      if(replies[c.id].length!==c.reply_count) fail('thread_changed_or_incomplete');
+    }
+  }
+  return {task_id:id,complete:true,comments,replies,sha256:await digest(JSON.stringify({comments,replies}))};
+}
+async function registry(api) {
+  const all=[],seen=new Set();
+  for(let page=0;page<10;page++) {
+    const r=await api.call('/api/v2/list/'+PORTFOLIO+'/task?include_timl=true&include_closed=true&subtasks=false&page='+page);
+    if(!Array.isArray(r?.tasks)) fail('registry_incomplete');
+    for(const task of r.tasks) {
+      if(!task?.id||seen.has(String(task.id))) fail('registry_pagination_conflict'); seen.add(String(task.id));
+      all.push({id:String(task.id),name:task.name,status:task.status,archived:task.archived===true});
+    }
+    if(r.tasks.length<100) return {list_id:PORTFOLIO,complete:true,tasks:all};
+  }
+  fail('registry_page_budget_exhausted');
+}
+function authority(id,task,history,entries) {
+  const p=PROJECTS[id]; const comment=history.comments.find(c=>c.id===p.authority);
+  const marker='AUTHORITY_GRANTED '+p.code;
+  const present=!!comment&&comment.comment_text.split('\n',1)[0].startsWith(marker);
+  const member=entries.tasks.find(t=>t.id===id);
+  const status=typeof member?.status==='string'?member.status:member?.status?.status;
+  const revoked=history.comments.some(c=>new RegExp('^AUTHORITY_(?:REVOKED|PAUSED) '+p.code+'(?:\\b|$)').test(c.comment_text));
+  const paused=task.archived||member?.archived||/^(paused|complete|completed|closed)$/i.test(status??'');
+  return {comment_id:p.authority,present,registry_present:!!member,paused_or_closed:!!paused,explicit_revocation_marker:revoked,
+    admitted:present&&!!member&&!paused&&!revoked,
+    limitation:'Read all returned comments for free-text Phil revocation/Paused instructions. Structural admission never grants new business actions.'};
+}
+async function target(api,ref) {
+  keys(ref,['kind','task_id'],['kind']);
+  if(ref.kind==='task') { if(!PROJECTS[ref.task_id]) fail('report_task_not_allowlisted'); const t=await readTask(api,ref.task_id);return {text:t.description,sha256:t.sha256,path:'/api/v2/task/'+ref.task_id,bodyKey:'markdown_description'}; }
+  if(ref.task_id!==undefined) fail('invalid_target');
+  if(ref.kind==='panel') {const r=await api.call(PANEL+'?content_format=text%2Fmd');if(r?.id&&r.id!=='8cq1kxu-436')fail('panel_identity_mismatch');if(typeof r?.content!=='string')fail('panel_content_unavailable');return {text:r.content,sha256:await digest(r.content),path:PANEL,bodyKey:'content'};}
+  if(ref.kind==='portfolio') {const r=await api.call('/api/v2/list/'+PORTFOLIO);if(String(r?.id)!==PORTFOLIO||typeof r?.content!=='string')fail('list_identity_mismatch');return {text:r.content,sha256:await digest(r.content),path:'/api/v2/list/'+PORTFOLIO,bodyKey:'content'};}
+  fail('invalid_target');
+}
+export function patched(before,ref,edits) {
+  if(!Array.isArray(edits)||!edits.length||edits.length>8) fail('invalid_patch');
+  // Exact fragments in current summaries only. The original audit/evidence tail
+  // is never replaceable by this reporting capability.
+  const boundaries=ref.kind==='panel'?['## Authority and configuration audit']:ref.kind==='portfolio'?['PREVIOUS CHECKS / AUDIT — retained:']:['## Authority and finish line','## Acceptance and authority','## Commissioning acceptance and authority'];
+  const boundary=boundaries.map(b=>before.indexOf(b)).filter(i=>i>=0).sort((a,b)=>a-b)[0];
+  if(boundary===undefined) fail('report_boundary_unavailable');
+  let prefix=before.slice(0,boundary);const tail=before.slice(boundary);
+  for(const edit of edits) {
+    keys(edit,['find','replace'],['find','replace']);text(edit.find,10000);text(edit.replace,16000);
+    const at=prefix.indexOf(edit.find);if(at<0||prefix.indexOf(edit.find,at+1)>=0)fail('patch_fragment_not_unique');
+    prefix=prefix.slice(0,at)+edit.replace+prefix.slice(at+edit.find.length);
+  }
+  return prefix+tail;
+}
+const requestId=id=>{if(typeof id!=='string'||!/^[A-Za-z0-9_-]{8,100}$/.test(id))fail('invalid_request_id');return id;};
+async function admittedForReport(api,id) {
+  const t=await readTask(api,id),h=await readComments(api,id),r=await registry(api);
+  if(!authority(id,t,h,r).admitted) fail('current_project_authority_unverified');
+}
+export async function executeClickUp(input,env,sql,fetcher=fetch,clock=Date.now) {
+  const api=makeApi(env,sql,fetcher,clock); const checkedAt=new Date(clock()).toISOString();
+  try {
+    if(encoder.encode(JSON.stringify(input)).length>180000)fail('request_too_large');
+    keys(input,['action','scope','include_related','task_id','resource','expected_sha256','edits','plan_sha256','request_id','confirmation','comment_text'],['action']);
+    let result;
+    if(input.action==='snapshot') {
+      keys(input,['action','scope','include_related'],['action','scope']);
+      if(!['portfolio','heartbeat'].includes(input.scope)||input.include_related!==undefined&&typeof input.include_related!=='boolean')fail('invalid_snapshot');
+      const hbTask=await readTask(api,'14ym01uz1g4');const hb=await readComments(api,hbTask.id);
+      result={scope:input.scope,heartbeat:{task:hbTask,...hb}};
+      if(input.scope==='portfolio') {
+        const entries=await registry(api);const projects=[];
+        for(const id of Object.keys(PROJECTS)) {const task=await readTask(api,id),history=await readComments(api,id);projects.push({task,...history,authority:authority(id,task,history,entries)});}
+        result={...result,registry:entries,panel:await target(api,{kind:'panel'}),portfolio:await target(api,{kind:'portfolio'}),projects};
+        if(input.include_related) {result.related=[];for(const id of ['14ym01v0mg7','14ym01uz18n','14ym01uz18q','14ym01ukupm'])result.related.push({task:await readTask(api,id),...await readComments(api,id)});}
+      }
+      result={...result,complete:true,read_only:true,write_performed:false};
+    } else if(input.action==='task') {
+      keys(input,['action','task_id'],['action','task_id']);result={task:await readTask(api,input.task_id),...await readComments(api,input.task_id),read_only:true,write_performed:false};
+    } else if(input.action==='preview_report') {
+      keys(input,['action','resource','expected_sha256','edits'],['action','resource','expected_sha256','edits']);
+      const t=await target(api,input.resource);if(t.sha256!==input.expected_sha256)fail('report_source_changed');
+      const after=patched(t.text,input.resource,input.edits);
+      const plan={resource:input.resource,before_sha256:t.sha256,after_sha256:await digest(after),edits:input.edits};
+      const hash=await digest(JSON.stringify(plan));sql.exec('INSERT INTO clickup_access_plans VALUES (?,?,?) ON CONFLICT(id) DO NOTHING',hash,JSON.stringify(plan),clock());
+      result={state:'preview',plan_sha256:hash,...plan,changed:after!==t.text,write_performed:false};
+    } else if(input.action==='apply_report') {
+      keys(input,['action','plan_sha256','request_id','confirmation'],['action','plan_sha256','request_id','confirmation']);
+      if(input.confirmation!==CONFIRM)fail('confirmation_required');requestId(input.request_id);
+      const stored=[...sql.exec('SELECT * FROM clickup_access_plans WHERE id=?',String(input.plan_sha256))][0];
+      if(!stored||clock()-stored.created>3600000)fail('report_plan_expired_or_missing');
+      const plan=JSON.parse(stored.payload),hash=await digest(JSON.stringify(plan));if(hash!==input.plan_sha256)fail('report_plan_conflict');
+      const old=[...sql.exec('SELECT * FROM clickup_access_writes WHERE id=?',input.request_id)][0];
+      if(old&&old.digest!==hash)fail('request_id_conflict');
+      if(old?.result) return {schema:1,source:'clickup_standard_api',...JSON.parse(old.result),write_performed:false,reused:true,checkedAt,api_requests:api.requests};
+      if(plan.resource.kind==='task')await admittedForReport(api,plan.resource.task_id);
+      const t=await target(api,plan.resource);
+      if(old) {if(t.sha256!==plan.after_sha256)fail('uncertain_report_requires_reconciliation');}
+      else {
+        if(t.sha256!==plan.before_sha256)fail('report_source_changed');
+        const after=patched(t.text,plan.resource,plan.edits);if(await digest(after)!==plan.after_sha256)fail('report_plan_conflict');
+        if(after===t.text)return {schema:1,state:'unchanged',checkedAt,write_performed:false,api_requests:api.requests};
+        // Reserve BEFORE PUT. An unknown acknowledgement is only reconciled by GET.
+        sql.exec('INSERT INTO clickup_access_writes VALUES (?,?,?,NULL)',input.request_id,hash,JSON.stringify(plan));
+        await api.call(t.path,'PUT',{[t.bodyKey]:after,...(plan.resource.kind==='panel'?{content_format:'text/md',content_edit_mode:'replace'}:{})});
+      }
+      const readback=await target(api,plan.resource);if(readback.sha256!==plan.after_sha256)fail('report_readback_unverified');
+      result={state:'verified',resource:plan.resource,sha256:readback.sha256,write_performed:true,verified:true,request_id:input.request_id};
+      sql.exec('UPDATE clickup_access_writes SET result=? WHERE id=?',JSON.stringify(result),input.request_id);
+    } else if(input.action==='evidence') {
+      keys(input,['action','task_id','request_id','confirmation','comment_text'],['action','task_id','request_id','confirmation','comment_text']);
+      if(!PROJECTS[input.task_id])fail('report_task_not_allowlisted');if(input.confirmation!==CONFIRM)fail('confirmation_required');requestId(input.request_id);text(input.comment_text,24000);
+      const body='COORDINATOR EVIDENCE '+input.request_id+'\n'+input.comment_text;
+      const hash=await digest(input.task_id+'\n'+body);const old=[...sql.exec('SELECT * FROM clickup_access_writes WHERE id=?',input.request_id)][0];
+      if(old&&old.digest!==hash)fail('request_id_conflict');
+      if(old?.result)return {schema:1,source:'clickup_standard_api',...JSON.parse(old.result),write_performed:false,reused:true,checkedAt,api_requests:api.requests};
+      await admittedForReport(api,input.task_id);
+      const history=await readComments(api,input.task_id);const existing=history.comments.filter(c=>c.comment_text.split('\n',1)[0]==='COORDINATOR EVIDENCE '+input.request_id);
+      if(existing.length>1||existing.some(c=>c.comment_text!==body))fail('evidence_conflict');
+      if(!existing.length) {
+        if(old)fail('uncertain_comment_requires_reconciliation');
+        sql.exec('INSERT INTO clickup_access_writes VALUES (?,?,?,NULL)',input.request_id,hash,JSON.stringify({task_id:input.task_id,body}));
+        await api.call('/api/v2/task/'+input.task_id+'/comment','POST',{comment_text:body,notify_all:false});
+      }
+      const rb=(await readComments(api,input.task_id)).comments.filter(c=>c.comment_text===body);
+      if(rb.length!==1)fail('comment_readback_unverified');
+      result={state:'verified',task_id:input.task_id,comment_id:rb[0].id,url:'https://app.clickup.com/t/'+input.task_id+'?comment='+rb[0].id,verified:true,write_performed:!existing.length};
+      if(!old&&existing.length)sql.exec('INSERT INTO clickup_access_writes VALUES (?,?,?,NULL)',input.request_id,hash,JSON.stringify({task_id:input.task_id,body}));
+      sql.exec('UPDATE clickup_access_writes SET result=? WHERE id=?',JSON.stringify(result),input.request_id);
+    } else fail('unsupported_action');
+    return {schema:1,source:'clickup_standard_api',checkedAt,completedAt:new Date(clock()).toISOString(),sourceDate:api.sourceDate,timeZone:'Australia/Sydney',...result,api_requests:api.requests};
+  } catch(error) {
+    return {schema:1,source:'clickup_standard_api',state:'blocked',complete:false,checkedAt,owner:'ChatGPT Work',
+      condition:error instanceof AccessError?error.condition:'access_unverified',retry_after_seconds:error instanceof AccessError?error.retryAfter:0,api_requests:api.requests,
+      write_performed:'unknown_if_reserved',next:'Reconcile current source/authority and any reserved write before retry. Never replay an uncertain POST or PUT.'};
+  }
+}

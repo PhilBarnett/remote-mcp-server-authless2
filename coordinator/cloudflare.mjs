@@ -1,4 +1,5 @@
-import { DurableObject, WorkflowEntrypoint } from "cloudflare:workers";
+import { DurableObject, WorkflowEntrypoint, WorkerEntrypoint } from "cloudflare:workers";
+import { initClickUp, executeClickUp } from "./clickup-access.mjs";
 import { coordinate, initLedger, readVerdict, recordVerdict, observationKey } from "./coordinator.mjs";
 import { readReceipts } from "./receipt.mjs";
 import { project } from "./projection.mjs";
@@ -24,6 +25,8 @@ export class VerdictLedger extends DurableObject {
     this.healthEnv = env;
     this.healthQueue = Promise.resolve();
     this.intakeQueue = Promise.resolve();
+    this.clickupQueue = Promise.resolve();
+    initClickUp(this.sql);
     initLedger(this.sql);
     initIncidents(this.sql);
     initInference(this.sql);
@@ -36,6 +39,13 @@ export class VerdictLedger extends DurableObject {
     this.sql.exec("CREATE TABLE IF NOT EXISTS staging_write_claims (phase TEXT PRIMARY KEY, digest TEXT NOT NULL)");
   }
   record(jobId, digest, verdict) { return recordVerdict(this.sql, jobId, digest, verdict); }
+  async clickup(input) {
+    const previous = this.clickupQueue; let release;
+    this.clickupQueue = new Promise(resolve => { release = resolve; });
+    await previous;
+    try { return await executeClickUp(input, this.healthEnv, this.sql); }
+    finally { release(); }
+  }
   read(jobId) { return readVerdict(this.sql, jobId); }
   claimStagingWrite(phase, digest) {
     if (!["apply", "restore"].includes(phase) || !/^[a-f0-9]{64}$/.test(digest)) throw new Error("Invalid staging write reservation");
@@ -176,6 +186,14 @@ export class PullRequestInspection extends WorkflowEntrypoint {
       return inspectWorkspacePullRequest(event.payload, event.instanceId, allowed, step, this.env, github);
     }
     return inspectPullRequest(event.payload, event.instanceId, allowed, step, worker, github);
+  }
+}
+
+// Named RPC entrypoint; the public fetch handler remains 404 and no new HTTP
+// route, credential, assignment, Cron or business Workflow is introduced.
+export class CoordinatorClickUpAccess extends WorkerEntrypoint {
+  async execute(input) {
+    return this.env.VERDICTS.get(this.env.VERDICTS.idFromName('clickup-supervision-access-v1')).clickup(input);
   }
 }
 
