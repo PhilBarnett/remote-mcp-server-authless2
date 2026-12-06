@@ -1,3 +1,4 @@
+import { inspectInstagramInboxAccess } from "./tools/instagram-inbox-access";
 import { readCurtainGithubPullRequest } from "./tools/curtain-github-read";
 import { stagingMediaDiagnostics, stagingMediaMatches } from "./tools/staging-media-matches";
 import { googleExactBudgetSchema, prepareExactBudget, verifyExactBudget } from "./tools/google-budget-controls";
@@ -8392,6 +8393,28 @@ function createServer() {
 			} catch (error) {
 				return toolError(error);
 			}
+		},
+	);
+
+	server.registerTool(
+		"inspect_instagram_inbox_access",
+		{
+			annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+			description: "Check existing Instagram inbox access for an allowlisted Blindmotion Page. GET-only metadata probe; no customer message contents, sending or permission changes. Empty results never establish customer inbox coverage.",
+			inputSchema: z.object({ page_id: z.enum(["495035137016242", "1383784325241628"]) }).strict(),
+		},
+		async ({ page_id }) => {
+			try {
+				const config = getMetaConfig();
+				const workerEnv = env as unknown as Record<string, string | undefined>;
+				const commentsToken = workerEnv.META_COMMENTS_ACCESS_TOKEN?.trim();
+				const readAds = createCommentReader(() => config);
+				const readSocial = commentsToken ? createCommentReader(() => ({ ...config, accessToken: commentsToken })) : readAds;
+				return toolResult(await inspectInstagramInboxAccess(
+					(path, params, token) => (path.startsWith(config.adAccountId + "/") ? readAds : readSocial)(path, params, token),
+					config.adAccountId, page_id,
+				));
+			} catch { return toolError(new Error("Instagram inbox access could not be verified. No messages or permissions were changed.")); }
 		},
 	);
 
