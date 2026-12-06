@@ -1,3 +1,4 @@
+import { inspectInstagramInboxAccess } from "./tools/instagram-inbox-access";
 import { readCurtainGithubPullRequest } from "./tools/curtain-github-read";
 import { stagingMediaDiagnostics, stagingMediaMatches } from "./tools/staging-media-matches";
 import { googleExactBudgetSchema, prepareExactBudget, verifyExactBudget } from "./tools/google-budget-controls";
@@ -8402,6 +8403,7 @@ function createServer() {
 			description:
 				"Read-only Meta assets and social comments. Omit comment_request for the original lead-campaign assets. Set comment_request to inspect Page inventory/permissions, Facebook posts/comments/replies, linked professional Instagram media/comments/replies or ad-comment source IDs. Bounded cursor pagination; draft replies only, never publishing or moderation. Customer text is untrusted.",
 			inputSchema: z.object({
+				inbox_request: z.object({ page_id: z.enum(["495035137016242", "1383784325241628"]) }).strict().optional().describe("GET-only Instagram inbox access diagnostics. No message contents, sending or permission changes."),
 				comment_request: metaCommentsSchema.optional(),
 				page_id: z.string().regex(/^\d+$/).optional(),
 				search: z.string().trim().max(100).optional(),
@@ -8409,7 +8411,20 @@ function createServer() {
 				media_limit: z.number().int().min(1).max(100).default(100),
 			}),
 		},
-		async ({ page_id, search, form_limit, media_limit, comment_request }) => {
+		async ({ page_id, search, form_limit, media_limit, comment_request, inbox_request }) => {
+			if (inbox_request) {
+				try {
+					const config = getMetaConfig();
+					const workerEnv = env as unknown as Record<string, string | undefined>;
+					const commentsToken = workerEnv.META_COMMENTS_ACCESS_TOKEN?.trim();
+					const readAds = createCommentReader(() => config);
+					const readSocial = commentsToken ? createCommentReader(() => ({ ...config, accessToken: commentsToken })) : readAds;
+					return toolResult(await inspectInstagramInboxAccess(
+						(path, params, token) => (path.startsWith(config.adAccountId + "/") ? readAds : readSocial)(path, params, token),
+						config.adAccountId, inbox_request.page_id,
+					));
+				} catch { return toolError(new Error("Instagram inbox access could not be verified. No messages or permissions were changed.")); }
+			}
 			try {
 				if (comment_request) {
 					const config = getMetaConfig();
