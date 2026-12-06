@@ -42,6 +42,27 @@ function fixture() {
 }
 const edits=[{find:'Old result',replace:'Verified useful result'}];
 const confirm='CONFIRM CLICKUP COORDINATOR REPORT';
+test('targeted report read makes exactly one GET and never claims current project authority',async()=>{
+  for(const resource of [{kind:'panel'},{kind:'portfolio'},{kind:'task',task_id:'14ym01uz18p'}]){
+    const f=fixture(),r=await f.run({action:'read_report',resource});
+    assert.equal(r.read_only,true);assert.equal(r.write_performed,false);assert.equal(r.api_requests,1);
+    assert.equal(r.authority_verified,false);assert.equal(r.evidence_scope,'report_content_only');
+    assert.equal(r.sha256,await digest(r.text));assert.equal(f.trace[0].method,'GET');
+  }
+  const f=fixture();for(const input of [{action:'read_report',resource:{kind:'task',task_id:'9258'}},{action:'read_report',resource:{kind:'panel'},scope:'portfolio'}])assert.equal((await f.run(input)).state,'blocked');
+  assert.equal(f.trace.length,0);
+});
+test('evidence reuses the same fresh authority history before POST and independently reads back once',async()=>{
+  const f=fixture();const id='14ym01uz18p';
+  for(let n=0;n<30;n++)f.histories[id].unshift({id:String(n),date:String(1000+n),comment_text:'Prior evidence',reply_count:0});
+  const r=await f.run({action:'evidence',task_id:id,request_id:'efficient_evidence_1',confirmation:confirm,comment_text:'Useful result'});
+  assert.equal(r.verified,true);assert.equal(r.api_requests,7);
+  assert.equal(f.trace.filter(c=>c.method==='GET'&&new URL(c.url).pathname.endsWith('/comment')).length,4);
+  assert.equal(f.trace.filter(c=>c.method==='POST').length,1);assert.equal(f.trace.at(-1).method,'GET');
+  const g=fixture();g.missingMember=true;
+  assert.equal((await g.run({action:'evidence',task_id:id,request_id:'efficient_evidence_2',confirmation:confirm,comment_text:'Useful result'})).condition,'current_project_authority_unverified');
+  assert.ok(g.trace.every(c=>c.method==='GET'));
+});
 test('portfolio reads complete descriptions, old-page authority and threaded comments with one scoped call',async()=>{
   const f=fixture();for(let n=1;n<=30;n++)f.histories['14ym01uvycx'].unshift({id:String(n),date:String(n+100),comment_text:'Evidence '+n,reply_count:n===1?1:0});
   const r=await f.run({action:'snapshot',scope:'portfolio',include_related:true});
@@ -101,4 +122,99 @@ test('429 cooldown is durable and suppresses further HTTP requests',async()=>{
 });
 test('redirects are refused and there is no automatic upstream retry',async()=>{
   const f=fixture();f.override=()=>new Response(null,{status:302,headers:{Location:'https://evil.test/token'}});assert.equal((await f.run({action:'snapshot',scope:'heartbeat'})).condition,'api_http_302');assert.equal(f.trace.length,1);
+});
+
+for(const [status,body] of [[204,null],[200,''],[200,'OK'],[200,'{broken'],[202,'accepted']]) {
+  test(`report accepts ${status}/${JSON.stringify(body)} acknowledgement only after independent GET`,async()=>{
+    const f=fixture();
+    f.override=(u,i)=>{
+      if(i.method!=='PUT')return;
+      f.panel=JSON.parse(i.body).content.replaceAll('api_report','api\\_report');
+      return new Response(body,{status});
+    };
+    const plan=await f.run({action:'preview_report',resource:{kind:'panel'},expected_sha256:await digest(f.panel),edits:[{find:'Old result',replace:'api_report succeeded'}]});
+    const r=await f.run({action:'apply_report',plan_sha256:plan.plan_sha256,request_id:'ack_shape_test',confirmation:confirm});
+    assert.equal(r.verified,true);assert.equal(r.api_requests,3);
+    assert.equal(r.readback_equivalence,'literal_inword_underscore_escaping_v1');
+    assert.equal(r.sha256,await digest(f.panel));assert.notEqual(r.sha256,r.expected_sha256);
+    assert.deepEqual(f.trace.slice(-3).map(c=>c.method),['GET','PUT','GET']);
+  });
+}
+test('successful mutation acknowledgement with wrong persisted content never verifies',async()=>{
+  const f=fixture();f.override=(u,i)=>i.method==='PUT'?new Response('OK'):null;
+  const plan=await f.run({action:'preview_report',resource:{kind:'panel'},expected_sha256:await digest(f.panel),edits});
+  const input={action:'apply_report',plan_sha256:plan.plan_sha256,request_id:'wrong_readback',confirmation:confirm};
+  assert.equal((await f.run(input)).condition,'report_readback_unverified');
+  assert.equal((await f.run(input)).condition,'uncertain_report_requires_reconciliation');
+  assert.equal(f.trace.filter(c=>c.method==='PUT').length,1);
+});
+test('malformed GET remains blocked and upstream response content stays redacted',async()=>{
+  const f=fixture();f.override=()=>new Response('private-read private-write <html>');
+  const r=await f.run({action:'snapshot',scope:'heartbeat'});
+  assert.equal(r.condition,'api_invalid_json');assert.ok(!JSON.stringify(r).includes('private-'));
+});
+test('empty comment acknowledgement still requires exact full-history independent readback',async()=>{
+  const f=fixture();f.override=(u,i)=>{
+    if(i.method!=='POST')return;
+    f.histories['14ym01uz18p'].unshift({id:'999998',date:'300',comment_text:JSON.parse(i.body).comment_text,reply_count:0});
+    return new Response(null,{status:204});
+  };
+  const r=await f.run({action:'evidence',task_id:'14ym01uz18p',request_id:'empty_ack_comment',confirmation:confirm,comment_text:'Bounded evidence'});
+  assert.equal(r.verified,true);assert.equal(r.comment_id,'999998');assert.equal(f.trace.at(-1).method,'GET');
+});
+test('lost acknowledgement plus escaped prose reconciles after expiry with one GET and no second PUT',async()=>{
+  const f=fixture();f.override=(u,i)=>{
+    if(i.method!=='PUT')return;
+    f.panel=JSON.parse(i.body).content.replaceAll('api_report','api\\_report');
+    throw Error('private-write response lost');
+  };
+  const plan=await f.run({action:'preview_report',resource:{kind:'panel'},expected_sha256:await digest(f.panel),edits:[{find:'Old result',replace:'api_report'}]});
+  const input={action:'apply_report',plan_sha256:plan.plan_sha256,request_id:'escaped_lost_ack',confirmation:confirm};
+  assert.equal((await f.run(input)).condition,'write_acknowledgement_unknown');
+  f.sql.exec('UPDATE clickup_access_plans SET created=?',f.now-3600001);f.override=null;
+  const r=await f.run(input);assert.equal(r.verified,true);assert.equal(r.reconciled,true);assert.equal(r.write_performed,false);assert.equal(r.api_requests,1);
+  assert.equal(f.trace.filter(c=>c.method==='PUT').length,1);
+  assert.equal((await f.run(input)).reused,true);
+});
+test('expired unreserved plan and changed raw pre-write hash refuse even equivalent escapes',async()=>{
+  const f=fixture();f.panel=f.panel.replace('Old result','old_result');
+  const plan=await f.run({action:'preview_report',resource:{kind:'panel'},expected_sha256:await digest(f.panel),edits:[{find:'old_result',replace:'new_result'}]});
+  f.panel=f.panel.replace('old_result','old\\_result');
+  assert.equal((await f.run({action:'apply_report',plan_sha256:plan.plan_sha256,request_id:'changed_raw_hash',confirmation:confirm})).condition,'report_source_changed');
+  f.sql.exec('UPDATE clickup_access_plans SET created=?',f.now-3600001);
+  const r=await f.run({action:'apply_report',plan_sha256:plan.plan_sha256,request_id:'expired_new_plan',confirmation:confirm});
+  assert.equal(r.condition,'report_plan_expired_or_missing');assert.equal(r.api_requests,0);assert.ok(f.trace.every(c=>c.method==='GET'));
+});
+test('readback equivalence rejects audit changes and meaningful Markdown/code/link differences',async()=>{
+  const cases=[
+    ['plain_identifier','changed_identifier'],['plain_identifier','plain\\\\_identifier'],
+    ['_emphasis_','\\_emphasis\\_'],['[label](url)','\\[label\\](url)'],
+    ['`code_identifier`','`code\\_identifier`'],['    code_identifier','    code\\_identifier'],
+    ['```\ncode_identifier\n```','```\ncode\\_identifier\n```'],
+    ['~~~\ncode_identifier\n~~~','~~~\ncode\\_identifier\n~~~'],
+    ['https://example.test/a_b','https://example.test/a\\_b'],
+    ['<a_b>','<a\\_b>'],['plain_identifier','plain_identifier '],
+  ];
+  for(const [expected,observed] of cases){
+    const f=fixture();f.override=(u,i)=>{if(i.method==='PUT'){f.panel=JSON.parse(i.body).content.replace(expected,observed);return new Response(null,{status:204});}};
+    const plan=await f.run({action:'preview_report',resource:{kind:'panel'},expected_sha256:await digest(f.panel),edits:[{find:'Old result',replace:expected}]});
+    assert.equal((await f.run({action:'apply_report',plan_sha256:plan.plan_sha256,request_id:'meaningful_difference',confirmation:confirm})).condition,'report_readback_unverified',expected);
+  }
+  const f=fixture();f.panel=f.panel.replace('KEEP USER AUDIT','KEEP_user_AUDIT');
+  f.override=(u,i)=>{if(i.method==='PUT'){f.panel=JSON.parse(i.body).content.replace('KEEP_user_AUDIT','KEEP\\_user_AUDIT');return new Response(null,{status:204});}};
+  const plan=await f.run({action:'preview_report',resource:{kind:'panel'},expected_sha256:await digest(f.panel),edits});
+  assert.equal((await f.run({action:'apply_report',plan_sha256:plan.plan_sha256,request_id:'audit_escape_difference',confirmation:confirm})).condition,'report_readback_unverified');
+});
+test('entire earlier panel snapshot is protected and legacy reservations keep exact readback',async()=>{
+  const f=fixture();f.panel='Old result\n## Earlier control panel snapshot\nOld summary\n## Authority and configuration audit\nAUDIT';
+  assert.throws(()=>patched(f.panel,{kind:'panel'},[{find:'Old summary',replace:'remove'}]));
+  const plan={resource:{kind:'panel'},before_sha256:await digest(f.panel),after_sha256:await digest(f.panel.replace('Old result','api_report')),edits:[{find:'Old result',replace:'api_report'}]};
+  const hash=await digest(JSON.stringify(plan));
+  f.sql.exec('INSERT INTO clickup_access_plans VALUES (?,?,?)',hash,JSON.stringify(plan),f.now-3600001);
+  f.sql.exec('INSERT INTO clickup_access_writes VALUES (?,?,?,NULL)','legacy_reserved_write',hash,JSON.stringify(plan));
+  f.panel=f.panel.replace('Old result','api\\_report');
+  const input={action:'apply_report',plan_sha256:hash,request_id:'legacy_reserved_write',confirmation:confirm};
+  assert.equal((await f.run(input)).condition,'uncertain_report_requires_reconciliation');
+  f.panel=f.panel.replace('api\\_report','api_report');assert.equal((await f.run(input)).verified,true);
+  assert.ok(f.trace.every(c=>c.method==='GET'));
 });
