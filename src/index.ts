@@ -8413,7 +8413,17 @@ function createServer() {
 		},
 		async ({ page_id, search, form_limit, media_limit, comment_request, inbox_request }) => {
 			if (inbox_request) {
-
+				try {
+					const config = getMetaConfig();
+					const workerEnv = env as unknown as Record<string, string | undefined>;
+					const commentsToken = workerEnv.META_COMMENTS_ACCESS_TOKEN?.trim();
+					const readAds = createCommentReader(() => config);
+					const readSocial = commentsToken ? createCommentReader(() => ({ ...config, accessToken: commentsToken })) : readAds;
+					return toolResult(await inspectInstagramInboxAccess(
+						(path, params, token) => (path.startsWith(config.adAccountId + "/") ? readAds : readSocial)(path, params, token),
+						config.adAccountId, inbox_request.page_id,
+					));
+				} catch { return toolError(new Error("Instagram inbox access could not be verified. No messages or permissions were changed.")); }
 			}
 			try {
 				if (comment_request) {
