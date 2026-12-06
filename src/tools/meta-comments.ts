@@ -35,10 +35,30 @@ type Config = { accessToken: string; adAccountId: string; apiVersion: string };
 type Params = Record<string, string | number | undefined>;
 type Row = Record<string, any>;
 type Get = (path: string, params?: Params, token?: string) => Promise<Row>;
-export class CommentReadError extends Error {}
+export type CommentReadDiagnostic = {
+	http_status: number;
+	api_code?: number;
+	api_subcode?: number;
+};
+export class CommentReadError extends Error {
+	readonly diagnostic?: CommentReadDiagnostic;
+	constructor(message: string, diagnostic?: CommentReadDiagnostic) {
+		super(message);
+		this.diagnostic = diagnostic;
+	}
+}
+const safeCode = (value: unknown): number | undefined =>
+	Number.isSafeInteger(value) && Number(value) >= 0 && Number(value) <= 1_000_000_000
+		? Number(value)
+		: undefined;
 const safeError = (status: number, body?: Row) =>
 	new CommentReadError(
 		`Meta comment read failed (HTTP ${status}${Number.isInteger(body?.error?.code) ? `; code ${body!.error.code}` : ""}${Number.isInteger(body?.error?.error_subcode) ? `; subcode ${body!.error.error_subcode}` : ""}). Check existing token access, Page tasks and app permissions. No permissions were changed.`,
+		{
+			http_status: status,
+			api_code: safeCode(body?.error?.code),
+			api_subcode: safeCode(body?.error?.error_subcode),
+		},
 	);
 
 // Dedicated GET-only transport: never logs API bodies, follows redirects, or exposes tokens.
