@@ -4722,6 +4722,26 @@ function toolError(error: unknown) {
 }
 
 // Staging maintenance uses the existing application-password connection, never browser cookies.
+// Fixed reviewed proposal only: no caller-supplied variables, rules or expressions.
+function proposePremiumChainLookup(value: unknown) {
+ const group: any = typeof value === 'string' ? JSON.parse(value) : structuredClone(value);
+ if (!Array.isArray(group?.fields) || group.fields.length !== 150 || !Array.isArray(group.variables) || group.variables.length !== 15) throw new Error('Premium WAPF shape changed.');
+ const ids = group.fields.map((f:any) => f.id);
+ const names = group.variables.map((v:any) => v.name);
+ if (new Set(ids).size !== ids.length || new Set(names).size !== names.length || names.includes('premium_chain_lookup')) throw new Error('Premium field or variable identity ambiguous.');
+ const chain = group.fields.find((f:any) => f.id === '6b0775bea87c8');
+ const choices = chain?.options?.choices;
+ if (!Array.isArray(choices) || JSON.stringify(choices.map((c:any) => c.slug)) !== JSON.stringify(['6jgni','zx1ow'])) throw new Error('Premium chain choice identities changed.');
+ const oldFormula = '(22+lookuptable(rb09_springasssit_50pcgm;6b0775be6e38a;6b0775bed1fb6))*[qty]*[var_linked_multiplier]';
+ if (choices.some((c:any) => c.pricing_type !== 'fx' || c.pricing_amount !== oldFormula)) throw new Error('Premium chain source formula changed.');
+ group.variables.push({default:'0',name:'premium_chain_lookup',rules:[
+  {type:'field',field:'6b0775be5636a',variable:'lookuptable(rb09_springasssit_50pcgm;6b0775be6e38a;6b0775bed1fb6)',condition:'==',value:'1j108'},
+  {type:'field',field:'6b0775be5636a',variable:'lookuptable(rb09_springasssit_50pcgm;6b0775bed8bc9;6b0775be6c066)',condition:'==',value:'70uf6'},
+ ]});
+ for (const choice of choices) choice.pricing_amount = '(22+[var_premium_chain_lookup])*[qty]*[var_linked_multiplier]';
+ return typeof value === 'string' ? JSON.stringify(group) : group;
+}
+
 function createStagingRollerMaintenance() {
  const schema = z.object({
   action: z.enum(['inspect','preview','apply']),
@@ -4732,6 +4752,7 @@ function createStagingRollerMaintenance() {
   plan_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   replacements: z.array(z.object({find:z.string().min(1).max(20000),replace:z.string().max(20000)}).strict()).max(30).optional(),
   field_updates: z.array(z.object({field_id:z.string().min(1),property:z.enum(['label','required','conditionals','pricing','options']),value_json:z.string().max(50000)}).strict()).max(30).optional(),
+  operation: z.literal('premium_chain_lookup_v1').optional(),
   confirmation: z.literal('CONFIRM APPLY STAGING ROLLER MAINTENANCE').optional(),
  }).strict();
  return {schema, run: async (input: z.infer<typeof schema>) => {
@@ -4770,7 +4791,11 @@ function createStagingRollerMaintenance() {
    if(input.action==='inspect') return toolResult({environment:'staging',write_performed:false,sha256:beforeHash,backup:before});
    if(input.expected_sha256!==beforeHash) throw new Error('State changed; inspect and preview again.');
    let next:any=structuredClone(before.value);
-   if(input.resource==='snippet') {
+   if(input.operation) {
+    if(input.resource!=='wapf' || input.id!==4788 || input.expected_name!=='Premium Roller Blinds' || beforeHash!=='4b7f715f051c25a4ce7b7252107fbeb341fbd04aced0bc26fd95343ccf88c5c8') throw new Error('Premium operation requires the exact reviewed staging product and whole-WAPF baseline.');
+    if(input.field_updates!==undefined || input.replacements!==undefined) throw new Error('Premium operation cannot be combined with other edits.');
+    next=proposePremiumChainLookup(before.value);
+   } else if(input.resource==='snippet') {
     if(!input.replacements?.length || input.field_updates?.length) throw new Error('Snippet requires only exact replacements.');
     for(const r of input.replacements) {
      if(r.find===r.replace || next.split(r.find).length!==2) throw new Error('Each source replacement must match exactly once and change content.');
