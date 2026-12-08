@@ -3,12 +3,13 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
 const META_RESUMABLE_VIDEO_UPLOAD_CONFIRMATION = "CONFIRM UPLOAD META VIDEO BATCH";
-const META_MAX_RESUMABLE_CHUNK_BYTES = 8_000_000;
 const META_MAX_HOST_VIDEO_FILE_BYTES = 80_000_000;
 const META_ECOMMERCE_AD_CREATE_CONFIRMATION = "CONFIRM CREATE PAUSED META ECOMMERCE AD";
 const META_AD_STATUS_CONFIRMATION = "CONFIRM META AD STATUS CHANGE";
 const META_ECOMMERCE_LAUNCH_CONFIRMATION = "CONFIRM LAUNCH META ECOMMERCE CAMPAIGN";
 const META_MAX_LIST_ITEMS = 500;
+const META_DUPLICATE_MAX_PAGES = 20;
+const META_AD_SCHEDULE_FIELD = "ad_schedule_end_time";
 
 type MetaConfig = {
 	accessToken: string;
@@ -68,6 +69,66 @@ function getToolkitMetaConfig(): MetaConfig {
 	};
 }
 
+// Graph error text may include signed URLs or request details. Only typed numeric fields cross the create-result boundary.
+class MetaProviderError extends Error {
+	constructor(message: string, readonly httpStatus: number, readonly providerCode?: number, readonly providerSubcode?: number, readonly blameFields: string[] = []) {
+		super(message);
+	}
+}
+
+// Repository TypeScript targets a library without the native Error options.
+class CausedMetaError extends Error {
+	constructor(message: string, readonly cause: unknown) { super(message); }
+}
+
+class DuplicateMetaAdError extends Error {
+	constructor(message: string, readonly adId: string) { super(message); }
+}
+
+class MetaThumbnailReadError extends Error {
+	constructor(readonly reason: string, readonly httpStatus?: number) { super(reason); }
+}
+
+function pausedCreateFailure(stage: string, error: unknown, adId?: string, creativeId?: string) {
+	let original = error;
+	while (original instanceof CausedMetaError) original = original.cause;
+	const provider = original instanceof MetaProviderError ? original : undefined;
+	const duplicate = original instanceof DuplicateMetaAdError ? original.adId : undefined;
+	const safeId = (value?: string) => value && /^\d+$/.test(value) ? value : undefined;
+	return textResult({
+		ok: false,
+		// A failed response after POST does not establish absence.
+		created: stage === "ad_create" || stage === "ad_readback" ? null : false,
+		activation_performed: false,
+		stage,
+		provider_http_status: provider?.httpStatus,
+		provider_code: provider?.providerCode,
+		provider_subcode: provider?.providerSubcode,
+		thumbnail_failure: original instanceof MetaThumbnailReadError ? original.reason : undefined,
+		thumbnail_http_status: original instanceof MetaThumbnailReadError ? original.httpStatus : undefined,
+		ad_id: safeId(adId ?? duplicate),
+		creative_id: safeId(creativeId),
+		may_have_created_ad: stage === "ad_create" || stage === "ad_readback",
+		do_not_retry: true,
+		next_action: "Inspect the exact ad or target ad-set inventory before any further creation. Do not activate an unverified ad.",
+	});
+}
+
+// Treat Meta's nested blame data as untrusted. Export only known ad fields.
+function metaAdBlameFields(data: unknown): string[] {
+	const allowed = new Set(["name", "adset_id", "status", "creative", "creative_id",
+		"ad_schedule_end_time", "conversion_domain", "execution_options", "object_story_spec", "video_id"]);
+	let value: any = data;
+	if (typeof value === "string" && value.length <= 4096) {
+		try { value = JSON.parse(value); } catch { return []; }
+	}
+	const specs = value?.blame_field_specs;
+	if (!Array.isArray(specs)) return [];
+	const names = specs.slice(0, 10).flatMap((spec: unknown) =>
+		Array.isArray(spec) ? spec.slice(0, 8) : [spec]);
+	return [...new Set(names.filter((field): field is string => typeof field === "string" && allowed.has(field)))];
+}
+
 async function toolkitMetaRequest(
 	path: string,
 	method: "GET" | "POST",
@@ -110,7 +171,13 @@ async function toolkitMetaRequest(
 			metaError?.error_subcode !== undefined ? `subcode=${metaError.error_subcode}` : null,
 			metaError?.fbtrace_id ? `fbtrace_id=${metaError.fbtrace_id}` : null,
 		].filter(Boolean).join("; ");
-		throw new Error(`Meta request failed (${response.status}): ${detail}${diagnostics ? ` [${diagnostics}]` : ""}`);
+		throw new MetaProviderError(
+			`Meta request failed (${response.status}): ${detail}${diagnostics ? ` [${diagnostics}]` : ""}`,
+			response.status,
+			Number.isSafeInteger(metaError?.code) ? metaError.code : undefined,
+			Number.isSafeInteger(metaError?.error_subcode) ? metaError.error_subcode : undefined,
+			metaAdBlameFields(metaError?.error_data),
+		);
 	}
 	return parsed;
 }
@@ -129,45 +196,13 @@ async function toolkitMetaPost(
 	} catch (error) {
 		if (!diagnosticContext) throw error;
 		const message = error instanceof Error ? error.message : String(error);
-		throw new Error(
-			`${message} [creative_diagnostic=${JSON.stringify(diagnosticContext)}]`,
-		);
+		throw new CausedMetaError(`${message} [creative_diagnostic=${JSON.stringify(diagnosticContext)}]`, error);
 	}
 }
 
 async function toolkitSha256Hex(bytes: Uint8Array) {
 	const digest = await crypto.subtle.digest("SHA-256", bytes);
 	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-async function transferMetaVideoChunk(
-	adAccountId: string,
-	accessToken: string,
-	apiVersion: string,
-	uploadSessionId: string,
-	startOffset: string,
-	bytes: Uint8Array,
-) {
-	const form = new FormData();
-	form.set("upload_phase", "transfer");
-	form.set("upload_session_id", uploadSessionId);
-	form.set("start_offset", startOffset);
-	form.set("video_file_chunk", new Blob([bytes], { type: "application/octet-stream" }), "chunk.bin");
-	const response = await fetch(
-		`https://graph.facebook.com/${apiVersion}/${adAccountId}/advideos`,
-		{
-			method: "POST",
-			headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
-			body: form,
-		},
-	);
-	const payload: any = await response.json().catch(() => ({}));
-	if (!response.ok || payload?.error) {
-		throw new Error(
-			`Meta resumable chunk transfer failed (${response.status}): ${payload?.error?.message ?? "unknown error"}`,
-		);
-	}
-	return payload;
 }
 
 function safeVideoFilename(filename: string, mimeType: "video/mp4" | "video/quicktime") {
@@ -184,6 +219,7 @@ function safeVideoFilename(filename: string, mimeType: "video/mp4" | "video/quic
 	}
 	return clean;
 }
+
 
 function toolkitSiteOrigin() {
 	const workerEnv = env as unknown as Record<string, string | undefined>;
@@ -243,6 +279,22 @@ function derivedVideoDimensions(video: any) {
 		.filter((item: any) => item.width > 0 && item.height > 0)
 		.sort((a: any, b: any) => b.width * b.height - a.width * a.height);
 	return candidates[0] ?? { width: null, height: null };
+}
+
+async function assertCreativeAttachedVideoReady(videoId: string) {
+	const video = await toolkitMetaGet(videoId, "id,title,length,status,format,picture");
+	if (String(video?.id ?? "") !== videoId) {
+		throw new Error(`Creative video ${videoId} could not be verified by Meta.`);
+	}
+	const status = video?.status ?? {};
+	if (
+		String(status?.video_status ?? "") !== "ready" ||
+		String(status?.uploading_phase?.status ?? "") !== "complete" ||
+		String(status?.processing_phase?.status ?? "") !== "complete"
+	) {
+		throw new Error(`Creative video ${videoId} is not fully processed and ready.`);
+	}
+	return { ...video, derived_dimensions: derivedVideoDimensions(video), ownership_source: "OWNED_AD_CREATIVE_DERIVATIVE" };
 }
 
 async function assertOwnedVideo(
@@ -327,7 +379,48 @@ async function assertAccountObject(
 	return object;
 }
 
-async function assertSalesAdsetForCreation(adsetId: string) {
+const LEGACY_ROLLER_WEBSITE_URL = "https://online.blindmotion.com.au/everyday-roller-blinds/";
+
+// Meta reports UNDEFINED for this existing website setup. Never infer website
+// delivery from that enum alone: require the exact reviewed parent and pixel,
+// plus a current, owned sibling ad whose creative still proves the website.
+async function assertReviewedLegacyRollerWebsiteDestination(adsetId: string, adset: any, campaign: any, destinationUrl: string) {
+	const countries = adset.targeting?.geo_locations?.countries;
+	const promoted = adset.promoted_object;
+	if (
+		adset.destination_type !== "UNDEFINED" ||
+		buildMetaDestination(destinationUrl, {}).destinationUrl !== LEGACY_ROLLER_WEBSITE_URL ||
+		adsetId !== "52667715090600" ||
+		String(adset.campaign_id) !== "52667333206000" ||
+		String(campaign.id) !== "52667333206000" ||
+		adset.status !== "ACTIVE" ||
+		campaign.status !== "ACTIVE" ||
+		String(promoted?.pixel_id) !== "645264952345909" ||
+		promoted?.application_id || promoted?.object_store_url || promoted?.lead_gen_form_id ||
+		!Array.isArray(countries) || countries.length !== 1 || countries[0] !== "AU"
+	) {
+		throw new Error("Parent ad set is not a WEBSITE / OFFSITE_CONVERSIONS sales ad set.");
+	}
+	const sibling = await assertAccountObject(
+		"52667715090400",
+		"ad",
+		"adset_id,campaign_id,status,creative{id,object_story_spec,asset_feed_spec}",
+	);
+	const siblingDestinations = collectDestinationUrls(sibling.creative);
+	const rollerPage = LEGACY_ROLLER_WEBSITE_URL;
+	if (
+		String(sibling.adset_id) !== adsetId ||
+		String(sibling.campaign_id) !== String(campaign.id) ||
+		sibling.status !== "ACTIVE" ||
+		String(sibling.creative?.id) !== "1034570949218456" ||
+		siblingDestinations.length === 0 ||
+		!siblingDestinations.every((candidate) => buildMetaDestination(candidate, {}).destinationUrl === rollerPage)
+	) {
+		throw new Error("Legacy roller website destination evidence changed. Re-review the existing active ad before creating a paused video.");
+	}
+}
+
+async function assertSalesAdsetForCreation(adsetId: string, destinationUrl: string) {
 	const adset = await assertAccountObject(
 		adsetId,
 		"adset",
@@ -336,7 +429,8 @@ async function assertSalesAdsetForCreation(adsetId: string) {
 	if (!["ACTIVE", "PAUSED"].includes(String(adset.status))) {
 		throw new Error("Website-sales ad creation requires an ACTIVE or PAUSED parent ad set.");
 	}
-	if (adset.destination_type !== "WEBSITE" || adset.optimization_goal !== "OFFSITE_CONVERSIONS") {
+	if (adset.optimization_goal !== "OFFSITE_CONVERSIONS" ||
+		!["WEBSITE", "UNDEFINED"].includes(adset.destination_type)) {
 		throw new Error("Parent ad set is not a WEBSITE / OFFSITE_CONVERSIONS sales ad set.");
 	}
 	const campaign = await assertAccountObject(
@@ -350,32 +444,130 @@ async function assertSalesAdsetForCreation(adsetId: string) {
 	) {
 		throw new Error("Parent campaign must be an ACTIVE or PAUSED OUTCOME_SALES campaign.");
 	}
+	if (adset.destination_type === "UNDEFINED") {
+		await assertReviewedLegacyRollerWebsiteDestination(adsetId, adset, campaign, destinationUrl);
+	}
 	return { adset, campaign };
 }
 
-async function refuseDuplicateAdName(name: string) {
+// Never follow a provider-supplied pagination URL (it can contain credentials).
+// Carry only the cursor into the same fixed, owned account edge. An incomplete
+// inventory is not permission to create an ad that might already exist.
+async function refuseDuplicateAdName(name: string, scope?: { adsetId: string; videoIds: string[]; destination: string }) {
 	const { adAccountId } = getToolkitMetaConfig();
-	const response = await toolkitMetaRequest(`${adAccountId}/ads`, "GET", {
-		fields: "id,name,status",
-		limit: META_MAX_LIST_ITEMS,
-	});
-	if ((response?.data ?? []).some((item: any) => String(item.name ?? "") === name)) {
-		throw new Error(`An ad named ${name} already exists in the configured ad account.`);
+	const cursors = new Set<string>();
+	let after: string | undefined;
+	for (let page = 0; page < META_DUPLICATE_MAX_PAGES; page++) {
+		const response = await toolkitMetaRequest(`${adAccountId}/ads`, "GET", {
+			fields: scope ? "id,name,status,adset_id,creative{id,object_story_spec,asset_feed_spec}" : "id,name,status",
+			limit: META_MAX_LIST_ITEMS,
+			after,
+		});
+		if (!Array.isArray(response?.data)) throw new Error("Meta ad duplicate inventory is incomplete.");
+		for (const item of response.data) {
+			if (String(item?.name ?? "") === name) throw new DuplicateMetaAdError(`An ad named ${name} already exists in the configured ad account.`, String(item.id));
+			if (scope && !/^\d+$/.test(String(item?.adset_id ?? ""))) throw new Error("Meta ad inventory entry did not identify its ad set; nothing created.");
+			if (!scope || String(item.adset_id) !== scope.adsetId) continue;
+			if (!item.creative?.id || (!item.creative.object_story_spec && !item.creative.asset_feed_spec)) {
+				throw new Error(`Cannot rule out a duplicate: creative for ad ${String(item.id)} is unavailable.`);
+			}
+			const existingVideos = collectVideoIds(item.creative);
+			if (!scope.videoIds.some((id) => existingVideos.has(id))) continue;
+			const destinations = collectDestinationUrls(item.creative);
+			// Reworded offer copy is not reliable evidence of distinct intent. For
+			// time-limited sales, block reused source video to the same landing
+			// page inside the target set, even if the operation name changed.
+			if (!destinations.length || destinations.some((url) => sameSalesLandingPage(url, scope.destination))) {
+				throw new DuplicateMetaAdError(`Potential duplicate source video on ad ${String(item.id)} in the target ad set. Inspect it by ID; nothing created.`, String(item.id));
+			}
+		}
+		if (!response.paging?.next) return;
+		const cursor = response.paging?.cursors?.after;
+		if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) {
+			throw new Error("Meta ad duplicate inventory pagination is incomplete.");
+		}
+		cursors.add(cursor);
+		after = cursor;
+	}
+	throw new Error("Meta ad duplicate inventory exceeded its safe page limit.");
+}
+
+function sameSalesLandingPage(left: string, right: string) {
+	try {
+		const a = new URL(left), b = new URL(right);
+		return a.origin === b.origin && a.pathname.replace(/\/$/, "") === b.pathname.replace(/\/$/, "");
+	} catch {
+		return false;
 	}
 }
 
-function assertTrustedVideoSourceUrl(value: string) {
-	const source = new URL(value);
-	if (
-		source.protocol !== "https:" ||
-		(source.hostname !== "oaiusercontent.com" && !source.hostname.endsWith(".oaiusercontent.com")) ||
-		source.username ||
-		source.password ||
-		source.hash
-	) {
-		throw new Error("source_url must be a credential-free HTTPS URL on oaiusercontent.com.");
+// The caller supplies an explicit offset, never an account- or server-local
+// wall-clock date. Compare instants, not provider-specific display offsets.
+function normalizeMetaAdCutoff(value: string, now = Date.now()) {
+	const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(Z|[+-]\d{2}:\d{2})$/.exec(value);
+	if (!match) throw new Error("Ad cutoff must be RFC 3339 with explicit time zone and whole seconds.");
+	const wall = Date.parse(`${match[1]}T${match[2]}Z`);
+	const stamp = Date.parse(value);
+	if (!Number.isFinite(wall) || !Number.isFinite(stamp) || new Date(wall).toISOString().slice(0, 19) !== `${match[1]}T${match[2]}` || stamp <= now) {
+		throw new Error("Ad cutoff is not a valid future instant.");
 	}
-	return source.toString();
+	return new Date(stamp).toISOString().replace(".000Z", "Z");
+}
+
+function metaAdCutoffMatches(observed: unknown, expected: string) {
+	// Graph usually returns ISO with a numeric offset without a colon.
+	if (typeof observed !== "string") return false;
+	const strict = observed.replace(/\.000(?=Z|[+-])/, "").replace(/([+-]\d{2})(\d{2})$/, "$1:$2");
+	try { return normalizeMetaAdCutoff(strict, 0) === expected; } catch { return false; }
+}
+
+async function readOwnedAdSchedule(id: string, expectedWhenSupported: boolean) {
+	try {
+		const ad = await assertAccountObject(id, "ad", META_AD_SCHEDULE_FIELD);
+		const schedule = ad[META_AD_SCHEDULE_FIELD];
+		if (schedule !== undefined && schedule !== null && (typeof schedule !== "string" || !schedule)) {
+			throw new Error("Meta returned an invalid ad schedule field.");
+		}
+		return { supported: true, cutoff: (schedule ?? null) as string | null };
+	} catch (error) {
+		// A version which explicitly rejects this single field can still
+		// serve old, non-timed workflows. Never swallow auth/ownership/errors
+		// or downgrade a request for a known deadline.
+		const message = error instanceof Error ? error.message : String(error);
+		if (!expectedWhenSupported && /code=100\b/.test(message) &&
+			/(?:nonexisting|unknown) field/i.test(message) && message.includes(META_AD_SCHEDULE_FIELD)) {
+			return { supported: false, cutoff: null };
+		}
+		throw error;
+	}
+}
+
+async function inspectExactOwnedSalesAd(adId: string, adsetId: string, campaignId: string, expectedCampaignName: string) {
+	// A dashboard-only draft may have a UI ID but does not resolve as a
+	// Graph ad. This path never publishes, converts or replaces it.
+	const [ad, adset, campaign] = await Promise.all([
+		assertAccountObject(adId, "ad", "status,effective_status,adset_id,campaign_id,creative{id,name,object_story_spec,asset_feed_spec,url_tags}"),
+		assertAccountObject(adsetId, "adset", "status,effective_status,campaign_id"),
+		assertAccountObject(campaignId, "campaign", "status,effective_status,objective"),
+	]);
+	if (String(ad.adset_id) !== adsetId || String(ad.campaign_id) !== campaignId ||
+		String(adset.campaign_id) !== campaignId || campaign.name !== expectedCampaignName || campaign.objective !== "OUTCOME_SALES") {
+		throw new Error("Meta ad, ad-set or sales campaign did not match the requested parents.");
+	}
+	const schedule = await readOwnedAdSchedule(adId, false);
+	return {
+		graph_visible: true,
+		read_only: true,
+		ad: {
+			id: ad.id, name: ad.name, status: ad.status, effective_status: ad.effective_status,
+			creative_id: ad.creative?.id ?? null,
+			video_ids: [...collectVideoIds(ad.creative)],
+			destination_urls: collectDestinationUrls(ad.creative),
+			ad_schedule_end_time: schedule.cutoff, schedule_field_supported: schedule.supported,
+		},
+		adset: { id: adset.id, name: adset.name, status: adset.status, effective_status: adset.effective_status },
+		campaign: { id: campaign.id, name: campaign.name, status: campaign.status, effective_status: campaign.effective_status },
+	};
 }
 
 function collectStringsByKey(value: unknown, keys: Set<string>, results: string[] = []) {
@@ -438,10 +630,143 @@ function buildMetaCreativeDiagnostic(
 	};
 }
 
+// Query only after the caller verifies the video belongs to our ad account.
+async function getOwnedVideoThumbnail(videoId: string) {
+	let response;
+	try {
+		response = await toolkitMetaRequest(`${videoId}/thumbnails`, "GET", { fields: "uri,width,height,is_preferred", limit: 50 });
+	} catch (error) {
+		throw new CausedMetaError(`Meta did not allow thumbnail inspection for owned video ${videoId}.`, error);
+	}
+	const thumbnails: unknown[] = Array.isArray(response?.data) ? response.data : [];
+	const eligible = thumbnails.flatMap((item) => {
+		if (!item || typeof item !== "object") return [];
+		const { uri, width, height, is_preferred } = item as Record<string, unknown>;
+		// Do not fall back to the often low-resolution preview picture or rewrite a signed CDN URL.
+		if (typeof uri !== "string" || uri.length > 4096 || /[\s\\]/.test(uri) ||
+			typeof width !== "number" || typeof height !== "number" ||
+			!Number.isSafeInteger(width) || !Number.isSafeInteger(height) ||
+			width < 256 || height < 256 || width > 8192 || height > 8192) return [];
+		let url: URL;
+		try { url = new URL(uri); } catch { return []; }
+		if (url.protocol !== "https:" || url.username || url.password || url.port || url.hash ||
+			!/^scontent(?:-[a-z0-9-]+)?(?:\.[a-z0-9-]+)*\.fbcdn\.net$/.test(url.hostname)) return [];
+		return [{ uri, width, height, area: width * height, preferred: is_preferred === true }];
+	});
+	eligible.sort((a, b) => b.area - a.area || Number(b.preferred) - Number(a.preferred));
+	if (!eligible[0]) throw new Error(`Owned Meta video ${videoId} has no suitable thumbnail (HTTPS Meta CDN, at least 256 × 256). No creative or ad was created.`);
+	return eligible[0];
+}
+
+async function readOwnedVideoThumbnailBytes(videoId: string, uri: string) {
+	const maxBytes = 4 * 1024 * 1024;
+	const mimeTypes = new Set(["image/jpeg", "image/png"]);
+	let bytes: Uint8Array;
+	try {
+		// Worker fetch has no cookie jar; send no headers, and explicitly omit credentials on runtimes that support it.
+		// Workers supports manual/follow only. Never follow a signed CDN URL's redirect.
+		const init = { redirect: "manual", credentials: "omit", signal: AbortSignal.timeout(10000) } as const;
+		const response = await fetch(uri, init);
+		if (response.status >= 300 && response.status < 400) throw new MetaThumbnailReadError("redirect_refused", response.status);
+		const mime = response.headers.get("content-type")?.split(";")[0].trim();
+		const declared = Number(response.headers.get("content-length"));
+		const badResponse = !response.ok ? "http_error" : !mime || !mimeTypes.has(mime) ? "unsupported_mime"
+			: declared > maxBytes ? "size_limit" : !response.body ? "empty_body" : undefined;
+		if (badResponse) {
+			await response.body?.cancel().catch(() => undefined);
+			throw new MetaThumbnailReadError(badResponse, response.status);
+		}
+		if (!response.body) throw new MetaThumbnailReadError("empty_body", response.status);
+		const reader = response.body.getReader();
+		const chunks: Uint8Array[] = [];
+		let length = 0;
+		try {
+			while (true) {
+				const { value, done } = await reader.read();
+				if (done) break;
+				length += value.length;
+				if (length > maxBytes) throw new MetaThumbnailReadError("size_limit");
+				chunks.push(value);
+			}
+		} finally {
+			await reader.cancel().catch(() => undefined);
+		}
+		bytes = new Uint8Array(length);
+		let offset = 0;
+		for (const chunk of chunks) {
+			bytes.set(chunk, offset);
+			offset += chunk.length;
+		}
+		const signature = mime === "image/jpeg"
+			? [255, 216, 255]
+			: [137, 80, 78, 71, 13, 10, 26, 10];
+		if (!signature.every((byte, i) => bytes[i] === byte)) throw new MetaThumbnailReadError("signature_mismatch");
+	} catch (error) {
+		// Signed CDN URLs and untrusted response details never appear in diagnostics.
+		throw new CausedMetaError(
+			`Owned Meta video ${videoId} thumbnail could not be retrieved safely. No image, creative or ad was created.`,
+			error instanceof MetaThumbnailReadError ? error : new MetaThumbnailReadError("transport_error"),
+		);
+	}
+	return bytes;
+}
+
+// Meta prohibits using its signed CDN URL as creative image_url. Send only
+// vetted bytes to our account's image library, then use the returned image_hash.
+async function registerOwnedVideoThumbnail(videoId: string, bytes: Uint8Array) {
+	let binary = "";
+	for (let i = 0; i < bytes.length; i += 8192) {
+		binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+	}
+	const { adAccountId } = getToolkitMetaConfig();
+	let result: { images?: Record<string, { hash?: unknown }> };
+	try {
+		result = await toolkitMetaPost(`${adAccountId}/adimages`, { bytes: btoa(binary) });
+	} catch (error) {
+		throw new CausedMetaError(`Meta did not confirm thumbnail registration for video ${videoId}. No creative or ad was created.`, error);
+	}
+	const images = Object.values(result?.images ?? {});
+	const hash = images[0]?.hash;
+	if (images.length !== 1 || typeof hash !== "string" || !/^[a-f0-9]{32}$/i.test(hash)) {
+		throw new Error(`Meta did not return one valid thumbnail hash for video ${videoId}. No creative or ad was created.`);
+	}
+	return hash;
+}
+
+async function prepareSinglePausedMetaAd(
+	input: { adset_id: string; video_id: string; expected_video_title: string; page_id: string; name: string;
+		destination_url: string; utm: UtmInput; ad_schedule_end_time?: string; known_existing_ad_id?: string },
+	setStage: (stage: string) => void,
+	scope?: { campaignId: string; campaignName: string },
+) {
+	const { adset_id, video_id, expected_video_title, page_id, name, destination_url, utm, ad_schedule_end_time, known_existing_ad_id } = input;
+	if (known_existing_ad_id) throw new Error(`Ad ${known_existing_ad_id} was supplied as existing. Inspect it by ID, not via create.`);
+	const cutoff = ad_schedule_end_time === undefined ? undefined : normalizeMetaAdCutoff(ad_schedule_end_time);
+	setStage("parent_validation");
+	const { campaign } = await assertSalesAdsetForCreation(adset_id, destination_url);
+	if (scope && (String(campaign.id) !== scope.campaignId || campaign.name !== scope.campaignName)) {
+		throw new Error("Target ad set does not match the exact requested campaign.");
+	}
+	setStage("page_ownership");
+	await assertOwnedPage(page_id);
+	setStage("video_ownership");
+	await assertOwnedVideo(video_id, { title: expected_video_title });
+	setStage("destination_validation");
+	const tracking = buildMetaDestination(destination_url, utm);
+	setStage("duplicate_inventory");
+	await refuseDuplicateAdName(name, cutoff ? { adsetId: adset_id, videoIds: [video_id], destination: tracking.destinationUrl } : undefined);
+	setStage("thumbnail_metadata");
+	const thumbnail = await getOwnedVideoThumbnail(video_id);
+	setStage("thumbnail_bytes");
+	const bytes = await readOwnedVideoThumbnailBytes(video_id, thumbnail.uri);
+	return { campaign, tracking, cutoff, thumbnail, bytes };
+}
+
 async function createWebsiteSalesVideoCreative(input: {
 	name: string;
 	pageId: string;
 	videoId: string;
+	thumbnailHash: string;
 	primaryText: string;
 	headline: string;
 	description?: string;
@@ -453,6 +778,7 @@ async function createWebsiteSalesVideoCreative(input: {
 	const instagramUserId = await resolveInstagramUserId(input.pageId);
 	const videoData: Record<string, unknown> = {
 		video_id: input.videoId,
+		image_hash: input.thumbnailHash,
 		message: input.primaryText,
 		title: input.headline,
 		call_to_action: {
@@ -548,21 +874,148 @@ async function createWebsiteSalesPlacementCreative(input: {
 	);
 }
 
-async function createPausedAd(adsetId: string, name: string, creativeId: string) {
+type ValidatePausedAdInput = {
+	adset_id: string; creative_id: string; video_id: string; name: string; destination_url: string;
+	ad_schedule_end_time: string; conversion_domain_reference_ad_id?: string;
+};
+
+async function inspectExistingCreative(input: {
+	creative_id: string; video_id: string; page_id: string; name: string;
+}, campaignId: string, campaignName: string) {
+	let reason = "campaign_scope_unverified";
+	try {
+		const campaign = await assertAccountObject(campaignId, "campaign", "objective");
+		if (campaign.name !== campaignName) return { reason };
+		reason = "page_scope_unverified";
+		await assertOwnedPage(input.page_id);
+		reason = "owned_video_unverified";
+		await assertOwnedVideo(input.video_id);
+		reason = "creative_read_or_scope_failed";
+		const item = await assertAccountObject(input.creative_id, "creative",
+			"video_id,object_story_spec,asset_feed_spec,effective_object_story_id");
+		const base = input.name + " | Creative";
+		const suffix = typeof item.name === "string" && item.name.startsWith(base) ? item.name.slice(base.length) : null;
+		if (suffix === null || (suffix !== "" && !/^ \d{4}-\d{2}-\d{2}-[a-f0-9]{32}$/.test(suffix))) {
+			return { reason: "creative_name_mismatch" };
+		}
+		const numeric = (value: unknown): value is string => typeof value === "string" && /^\d+$/.test(value);
+		const story = item.object_story_spec;
+		if (story?.page_id && story.page_id !== input.page_id) return { reason: "creative_page_mismatch" };
+		const storyVideo = numeric(story?.video_data?.video_id) ? story.video_data.video_id : null;
+		const feedVideos = [...collectVideoIds(item.asset_feed_spec)].filter(numeric);
+		const topVideo = numeric(item.video_id) ? item.video_id : null;
+		const attachmentVideos: string[] = [];
+		let storyRead = "absent";
+		const post = item.effective_object_story_id;
+		if (post) {
+			if (typeof post !== "string" || !/^\d+_\d+$/.test(post) || post.split("_")[0] !== input.page_id) {
+				return { reason: "effective_story_page_mismatch" };
+			}
+			storyRead = "unavailable";
+			try {
+				const result = await toolkitMetaGet(post, "id,attachments{media_type,target{id}}");
+				if (result.id === post && Array.isArray(result.attachments?.data)) {
+					storyRead = result.attachments.paging?.next ? "partial" : "read";
+					for (const attachment of result.attachments.data) {
+						if (attachment.media_type === "video" && numeric(attachment.target?.id)) attachmentVideos.push(attachment.target.id);
+					}
+				}
+			} catch { /* Return the exact creative evidence even if the post is unreadable. */ }
+		}
+		const sources = [storyVideo, ...feedVideos, ...attachmentVideos].filter(numeric);
+		const ids = new Set([...sources, topVideo].filter(numeric));
+		const evidence = !sources.length ? "missing_source_lineage" : ids.size > 1 ? "conflicting_video_ids"
+			: !ids.has(input.video_id) ? "source_video_mismatch" : "source_video_matches";
+		return { reason: evidence, creative_id: input.creative_id, top_level_video_id: topVideo,
+			story_video_id: storyVideo, asset_feed_video_ids: feedVideos, attachment_video_ids: attachmentVideos,
+			effective_story_read: storyRead };
+	} catch { return { reason }; }
+}
+
+async function validateExistingPausedAd(input: ValidatePausedAdInput, campaignId: string, expectedCampaignName: string) {
+	const cutoff = normalizeMetaAdCutoff(input.ad_schedule_end_time);
+	const destination = buildMetaDestination(input.destination_url, {}).destinationUrl;
+	const { campaign, adset } = await assertSalesAdsetForCreation(input.adset_id, destination);
+	if (String(campaign.id) !== campaignId || campaign.name !== expectedCampaignName) {
+		throw new Error("Target ad set does not match the exact requested campaign.");
+	}
+	const creative = await assertAccountObject(input.creative_id, "creative", "object_story_spec,asset_feed_spec");
+	const matches = (item: unknown) => {
+		const urls = collectDestinationUrls(item);
+		return urls.length > 0 && urls.every(url => buildMetaDestination(url, {}).destinationUrl === destination);
+	};
+	const videoIds = collectVideoIds(creative);
+	if (creative.name !== input.name || videoIds.size !== 1 || !videoIds.has(input.video_id) || !matches(creative)) {
+		throw new Error("Existing creative does not match the requested name, video and destination.");
+	}
+	await refuseDuplicateAdName(input.name, { adsetId: input.adset_id, videoIds: [input.video_id], destination });
+	let domain: string | undefined;
+	if (input.conversion_domain_reference_ad_id) {
+		const reference = await assertAccountObject(input.conversion_domain_reference_ad_id, "ad",
+			"adset_id,campaign_id,status,conversion_domain,creative{id,object_story_spec,asset_feed_spec}");
+		const observed = reference.conversion_domain;
+		const host = new URL(destination).hostname;
+		if (!adset.promoted_object?.pixel_id || String(reference.adset_id) !== input.adset_id ||
+			String(reference.campaign_id) !== campaignId || reference.status !== "ACTIVE" || !matches(reference.creative) ||
+			typeof observed !== "string" || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(observed) ||
+			!(host === observed || host.endsWith("." + observed))) {
+			throw new Error("The active sibling did not verify a conversion domain for this pixel and destination.");
+		}
+		domain = observed;
+	}
+	const { adAccountId } = getToolkitMetaConfig();
+	try {
+		// Meta enforces validate_only. No fallback POST, creation or status update.
+		const response = await toolkitMetaRequest(`${adAccountId}/ads`, "POST", {
+			name: input.name, adset_id: input.adset_id, status: "PAUSED",
+			creative: JSON.stringify({ creative_id: input.creative_id }),
+			[META_AD_SCHEDULE_FIELD]: cutoff,
+			conversion_domain: domain,
+			execution_options: JSON.stringify(["validate_only"]),
+		});
+		return { validation_only: true, validated: response?.success === true && !response?.id,
+			unexpected_response: response?.success !== true || !!response?.id, creative_id: input.creative_id,
+			cutoff, conversion_domain: domain ?? null };
+	} catch (error) {
+		if (!(error instanceof MetaProviderError)) {
+			return { validation_only: true, validated: false, transport_error: true, creative_id: input.creative_id };
+		}
+		return { validation_only: true, validated: false, creative_id: input.creative_id, cutoff,
+			conversion_domain: domain ?? null, provider_http_status: error.httpStatus,
+			provider_code: error.providerCode, provider_subcode: error.providerSubcode, blame_fields: error.blameFields };
+	}
+}
+
+async function createPausedAd(adsetId: string, name: string, creativeId: string, cutoff?: string, campaignId?: string, onCreated?: (id: string) => void) {
 	const { adAccountId } = getToolkitMetaConfig();
 	const created = await toolkitMetaPost(`${adAccountId}/ads`, {
 		name,
 		adset_id: adsetId,
 		status: "PAUSED",
 		creative: JSON.stringify({ creative_id: creativeId }),
+		[META_AD_SCHEDULE_FIELD]: cutoff,
 	});
-	const verified = await assertAccountObject(
-		String(created.id),
-		"ad",
-		"adset_id,campaign_id,status,effective_status,creative{id,name,object_story_spec,asset_feed_spec,url_tags}",
-	);
+	const createdId = String(created?.id ?? "");
+	if (!/^\d+$/.test(createdId)) throw new Error("Meta did not return an ad ID. Inspect the target set before retrying; creation may have occurred.");
+	onCreated?.(createdId);
+	let verified: Awaited<ReturnType<typeof assertAccountObject>>;
+	try {
+		verified = await assertAccountObject(
+			createdId,
+			"ad",
+			`adset_id,campaign_id,status,effective_status,creative{id,name,object_story_spec,asset_feed_spec,url_tags}${cutoff ? `,${META_AD_SCHEDULE_FIELD}` : ""}`,
+		);
+	} catch (error) {
+		throw new CausedMetaError(`Meta returned created ad ID ${createdId}, but readback failed. Inspect that exact ID; do not retry creation or activate it.`, error);
+	}
 	if (verified.status !== "PAUSED" || String(verified.adset_id) !== adsetId) {
-		throw new Error("Created ad failed PAUSED/ad-set verification.");
+		throw new Error(`Ad ${createdId} failed PAUSED/ad-set verification. Inspect that exact ID; do not retry or activate it.`);
+	}
+	if (cutoff && (verified.name !== name || String(verified.campaign_id) !== campaignId || String(verified.creative?.id) !== creativeId)) {
+		throw new Error(`Ad ${createdId} was created, but exact identity did not verify; inspect that ID and do not retry or activate.`);
+	}
+	if (cutoff && !metaAdCutoffMatches(verified[META_AD_SCHEDULE_FIELD], cutoff)) {
+		throw new Error(`Ad ${String(verified.id)} was created PAUSED, but its provider cutoff did not verify; inspect that ID, do not recreate or activate.`);
 	}
 	return verified;
 }
@@ -648,8 +1101,15 @@ async function buildPreflight(campaignId: string, expectedCampaignName: string) 
 	for (const videoId of [...videoIds].sort()) {
 		try {
 			ownedVideos.push(await assertOwnedVideo(videoId));
-		} catch (error) {
-			blockers.push(error instanceof Error ? error.message : String(error));
+		} catch (ownedError) {
+			try {
+				ownedVideos.push(await assertCreativeAttachedVideoReady(videoId));
+				warnings.push(
+					`Video ${videoId} is a Meta placement derivative attached to an owned ad creative; source ownership was validated at guarded ad creation.`,
+				);
+			} catch {
+				blockers.push(ownedError instanceof Error ? ownedError.message : String(ownedError));
+			}
 		}
 	}
 	const normalized = {
@@ -724,164 +1184,111 @@ const websiteAdCopySchema = {
 
 export function registerMetaEcommerceToolkit(server: McpServer) {
 	server.registerTool(
-		"upload_meta_ad_video_from_host_file_guarded",
+		"upload_meta_ad_video_from_url_guarded",
 		{
-			_meta: { "openai/fileParams": ["source_file"] },
 			description:
-				"Upload one MP4 or QuickTime video directly from a ChatGPT file parameter. ChatGPT supplies a temporary download URL plus file metadata in source_file. The Worker verifies trusted OpenAI hosting, exact byte length and whole-file SHA-256, then performs Meta's complete resumable upload and finish sequence. It cannot create or activate ads or campaigns.",
-			inputSchema: z.object({
-				title: z.string().trim().min(1).max(255),
-				filename: z.string().trim().min(5).max(200),
-				mime_type: z.enum(["video/mp4", "video/quicktime"]),
-				file_size: z.number().int().positive().max(META_MAX_HOST_VIDEO_FILE_BYTES),
-				expected_sha256: z.string().regex(/^[a-f0-9]{64}$/),
-				source_file: z.object({
-					download_url: z.string().url(),
-					file_id: z.string().min(1),
-					mime_type: z.string().optional(),
-					file_name: z.string().optional(),
+				"Guarded Blindmotion Meta video intake. PERMIT issues a short-lived single-use Worker upload permit for one MP4/MOV. URL retains the temporary oaiusercontent.com fetch path as a fallback. This tool cannot create or activate ads or campaigns.",
+			inputSchema: z.discriminatedUnion("action", [
+				z.object({
+					action: z.literal("permit"),
+					title: z.string().trim().min(1).max(255),
+					filename: z.string().trim().min(5).max(200),
+					mime_type: z.enum(["video/mp4", "video/quicktime"]),
+					file_size: z.number().int().positive().max(META_MAX_HOST_VIDEO_FILE_BYTES),
+					confirmation: z.literal(META_RESUMABLE_VIDEO_UPLOAD_CONFIRMATION),
 				}),
-				confirmation: z.literal(META_RESUMABLE_VIDEO_UPLOAD_CONFIRMATION),
-			}),
+				z.object({
+					action: z.literal("url"),
+					title: z.string().trim().min(1).max(255),
+					filename: z.string().trim().min(5).max(200),
+					mime_type: z.enum(["video/mp4", "video/quicktime"]),
+					file_size: z.number().int().positive().max(META_MAX_HOST_VIDEO_FILE_BYTES),
+					source_url: z.string().url(),
+					confirmation: z.literal(META_RESUMABLE_VIDEO_UPLOAD_CONFIRMATION),
+				}),
+			]),
 		},
-		async ({ title, filename, mime_type, file_size, expected_sha256, source_file }) => {
+		async (args) => {
 			try {
-				const safeFilename = safeVideoFilename(filename, mime_type);
-				if (source_file.mime_type && source_file.mime_type !== mime_type) {
-					throw new Error("ChatGPT file MIME type does not match mime_type.");
-				}
-				if (source_file.file_name) {
-					const sourceExtension = source_file.file_name.toLowerCase().split(".").pop();
-					const expectedExtension = mime_type === "video/mp4" ? "mp4" : "mov";
-					if (sourceExtension !== expectedExtension) {
-						throw new Error("ChatGPT file extension does not match mime_type.");
-					}
-				}
-				const trustedSource = assertTrustedVideoSourceUrl(source_file.download_url);
+				const safeFilename = safeVideoFilename(args.filename, args.mime_type);
 				const existing = (await listAccountVideos()).filter(
-					(item: any) => String(item?.title ?? "") === title,
+					(item: any) => String(item?.title ?? "") === args.title,
 				);
+				if (args.action === "permit" && existing.length === 1) {
+					return textResult({
+						action: "existing",
+						uploaded: true,
+						video_id: String(existing[0]?.id ?? ""),
+						processing_complete: existing[0]?.status?.processing_phase?.status === "complete",
+						filename: safeFilename,
+						mime_type: args.mime_type,
+						file_size: args.file_size,
+						ad_or_campaign_created: false,
+						activation_performed: false,
+					});
+				}
 				if (existing.length) {
-					throw new Error(
-						`Refusing host-file upload: ${existing.length} ad-account video(s) already use this exact title.`,
-					);
+					throw new Error(`Refusing upload: ${existing.length} owned video(s) already use this exact title.`);
 				}
-				const sourceResponse = await fetch(trustedSource, {
-					headers: { Accept: "video/mp4,video/quicktime,application/octet-stream" },
-					redirect: "follow",
-				});
-				if (!sourceResponse.ok) {
-					await sourceResponse.body?.cancel().catch(() => undefined);
-					throw new Error(`Host video source fetch failed: HTTP ${sourceResponse.status}.`);
+				if (args.action === "permit") {
+					const workerEnv = env as unknown as {
+						OAUTH_KV?: KVNamespace;
+					};
+					if (!workerEnv.OAUTH_KV) throw new Error("Media Intake permit store is unavailable.");
+					const tokenBytes = crypto.getRandomValues(new Uint8Array(32));
+					const token = Array.from(tokenBytes, byte => byte.toString(16).padStart(2, "0")).join("");
+					const permit = {
+						title: args.title,
+						filename: safeFilename,
+						mime_type: args.mime_type,
+						file_size: args.file_size,
+						created_at: Date.now(),
+					};
+					await workerEnv.OAUTH_KV.put(`media-intake-upload:${token}`, JSON.stringify(permit), {
+						expirationTtl: 600,
+					});
+					return textResult({
+						action: "permit",
+						upload_url: "https://remote-mcp-server-authless2.phil-cd4.workers.dev/media-intake/video",
+						upload_token: token,
+						expires_in_seconds: 600,
+						filename: safeFilename,
+						mime_type: args.mime_type,
+						file_size: args.file_size,
+						ad_or_campaign_created: false,
+						activation_performed: false,
+					});
 				}
-				const sourceType = (sourceResponse.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+				const source = new URL(args.source_url);
 				if (
-					sourceType &&
-					!["video/mp4", "video/quicktime", "application/octet-stream"].includes(sourceType)
+					source.protocol !== "https:" ||
+					(source.hostname !== "oaiusercontent.com" && !source.hostname.endsWith(".oaiusercontent.com")) ||
+					source.username ||
+					source.password ||
+					source.hash
 				) {
-					await sourceResponse.body?.cancel().catch(() => undefined);
-					throw new Error(`Host video source returned unsupported MIME type ${sourceType}.`);
+					throw new Error("source_url must be a credential-free HTTPS URL on oaiusercontent.com.");
 				}
-				const declaredLength = sourceResponse.headers.get("content-length");
-				if (declaredLength && Number(declaredLength) !== file_size) {
-					await sourceResponse.body?.cancel().catch(() => undefined);
-					throw new Error("Host video source Content-Length does not match file_size.");
-				}
-				const buffer = await sourceResponse.arrayBuffer();
-				const bytes = new Uint8Array(buffer);
-				if (bytes.length !== file_size) {
-					throw new Error(
-						`Host video source byte length ${bytes.length} does not match expected file_size ${file_size}.`,
-					);
-				}
-				const actualSha256 = await toolkitSha256Hex(bytes);
-				if (actualSha256 !== expected_sha256) {
-					throw new Error("Host video source SHA-256 does not match expected_sha256; no Meta upload was started.");
-				}
-				const { accessToken, apiVersion, adAccountId } = getToolkitMetaConfig();
-				const started = await toolkitMetaPost(`${adAccountId}/advideos`, {
-					upload_phase: "start",
-					file_size,
+				const { adAccountId } = getToolkitMetaConfig();
+				const uploaded = await toolkitMetaPost(`${adAccountId}/advideos`, {
+					file_url: source.toString(),
+					title: args.title,
 				});
-				const videoId = String(started?.video_id ?? "");
-				const uploadSessionId = String(started?.upload_session_id ?? "");
-				let currentStart = Number(started?.start_offset ?? NaN);
-				let currentEnd = Number(started?.end_offset ?? NaN);
-				if (
-					!/^\d+$/.test(videoId) ||
-					!/^\d+$/.test(uploadSessionId) ||
-					!Number.isSafeInteger(currentStart) ||
-					!Number.isSafeInteger(currentEnd) ||
-					currentEnd <= currentStart
-				) {
-					throw new Error("Meta did not return a valid resumable upload session.");
-				}
-				let transferCount = 0;
-				while (currentEnd > currentStart) {
-					const required = currentEnd - currentStart;
-					if (required > META_MAX_RESUMABLE_CHUNK_BYTES) {
-						throw new Error(
-							`Meta requested a ${required}-byte chunk, above the guarded ${META_MAX_RESUMABLE_CHUNK_BYTES}-byte limit.`,
-						);
-					}
-					if (currentEnd > bytes.length) {
-						throw new Error("Meta requested bytes beyond the verified host video file.");
-					}
-					const chunk = bytes.subarray(currentStart, currentEnd);
-					const payload = await transferMetaVideoChunk(
-						adAccountId,
-						accessToken,
-						apiVersion,
-						uploadSessionId,
-						String(currentStart),
-						chunk,
-					);
-					const nextStart = String(payload?.start_offset ?? "");
-					const nextEnd = String(payload?.end_offset ?? "");
-					if (
-						!/^\d+$/.test(nextStart) ||
-						!/^\d+$/.test(nextEnd) ||
-						nextStart !== String(currentEnd) ||
-						Number(nextEnd) < Number(nextStart)
-					) {
-						throw new Error("Meta returned unexpected resumable upload offsets after transfer.");
-					}
-					currentStart = Number(nextStart);
-					currentEnd = Number(nextEnd);
-					transferCount += 1;
-					if (transferCount > 100) throw new Error("Meta upload exceeded the guarded transfer-count limit.");
-				}
-				if (currentStart !== file_size || currentEnd !== file_size) {
-					throw new Error("Meta offsets do not prove the complete verified host file was transferred.");
-				}
-				const finished = await toolkitMetaPost(`${adAccountId}/advideos`, {
-					upload_phase: "finish",
-					upload_session_id: uploadSessionId,
-					title,
-				});
-				if (finished?.success !== true) {
-					throw new Error("Meta did not confirm host-file resumable upload completion.");
-				}
+				const videoId = String(uploaded?.id ?? uploaded?.video_id ?? "");
+				if (!/^\d+$/.test(videoId)) throw new Error("Meta did not return a video ID for URL upload.");
 				const visibleVideo = (await listAccountVideos()).find(
 					(item: any) => String(item?.id) === videoId,
 				);
 				return textResult({
+					action: "url",
 					uploaded: true,
 					video_id: videoId,
-					upload_session_id: uploadSessionId,
-					transfer_count: transferCount,
-					verified_sha256: actualSha256,
-					verified_file_size: bytes.length,
+					filename: safeFilename,
+					mime_type: args.mime_type,
+					file_size: args.file_size,
 					visible_as_owned_ad_account_video: Boolean(visibleVideo),
 					processing_complete: visibleVideo?.status?.processing_phase?.status === "complete",
 					video: visibleVideo ? { ...visibleVideo, derived_dimensions: derivedVideoDimensions(visibleVideo) } : null,
-					source_manifest: {
-						title,
-						filename: safeFilename,
-						mime_type,
-						file_size,
-						expected_sha256,
-					},
 					ad_or_campaign_created: false,
 					activation_performed: false,
 				});
@@ -937,26 +1344,31 @@ export function registerMetaEcommerceToolkit(server: McpServer) {
 		"create_meta_website_sales_video_ad_paused",
 		{
 			description:
-				"Create one PAUSED website-sales video ad from an explicitly validated owned Meta video. Parent campaign/ad set may be ACTIVE or PAUSED but must be OUTCOME_SALES / WEBSITE. Supports same-site UTM tracking and cannot activate delivery.",
+				"Create one PAUSED website-sales video ad from an explicitly validated owned Meta video. Parent campaign/ad set may be ACTIVE or PAUSED but must have a verified OUTCOME_SALES website destination. Supports same-site UTM tracking and cannot activate delivery.",
 			inputSchema: z.object({
 				adset_id: z.string().regex(/^\d+$/),
 				video_id: z.string().regex(/^\d+$/),
 				expected_video_title: z.string().max(255),
 				...websiteAdCopySchema,
+				ad_schedule_end_time: z.string().max(35).optional(),
+				known_existing_ad_id: z.string().regex(/^\d+$/).optional(),
 				confirmation: z.literal(META_ECOMMERCE_AD_CREATE_CONFIRMATION),
 			}),
 		},
-		async ({ adset_id, video_id, expected_video_title, page_id, name, primary_text, headline, description, cta_type, destination_url, utm }) => {
+		async ({ adset_id, video_id, expected_video_title, page_id, name, primary_text, headline, description, cta_type, destination_url, utm, ad_schedule_end_time, known_existing_ad_id }) => {
+			let stage = "input", adId = known_existing_ad_id, creativeId: string | undefined;
 			try {
-				await assertSalesAdsetForCreation(adset_id);
-				await assertOwnedPage(page_id);
-				await assertOwnedVideo(video_id, { title: expected_video_title });
-				await refuseDuplicateAdName(name);
-				const tracking = buildMetaDestination(destination_url, utm);
+				const { campaign, tracking, cutoff, bytes } = await prepareSinglePausedMetaAd({
+					adset_id, video_id, expected_video_title, page_id, name, destination_url, utm, ad_schedule_end_time, known_existing_ad_id,
+				}, (next) => { stage = next; });
+				stage = "thumbnail_image_registration";
+				const thumbnailHash = await registerOwnedVideoThumbnail(video_id, bytes);
+				stage = "creative_create";
 				const creative = await createWebsiteSalesVideoCreative({
 					name,
 					pageId: page_id,
 					videoId: video_id,
+					thumbnailHash,
 					primaryText: primary_text,
 					headline,
 					description,
@@ -964,10 +1376,15 @@ export function registerMetaEcommerceToolkit(server: McpServer) {
 					destinationUrl: tracking.destinationUrl,
 					urlTags: tracking.urlTags,
 				});
-				if (!creative?.id) throw new Error("Meta did not return a creative ID.");
-				const ad = await createPausedAd(adset_id, name, String(creative.id));
+				creativeId = String(creative?.id ?? "");
+				if (!/^\d+$/.test(creativeId)) throw new Error("Meta did not return a creative ID.");
+				stage = "ad_create";
+				const ad = await createPausedAd(adset_id, name, creativeId, cutoff, String(campaign.id), (id) => {
+					adId = id;
+					stage = "ad_readback";
+				});
 				if (!collectVideoIds(ad.creative).has(video_id)) {
-					throw new Error("Created ad did not verify against the intended video.");
+					throw new Error(`Ad ${String(ad.id)} did not verify against the intended video. Inspect that exact ID; do not retry or activate it.`);
 				}
 				return textResult({
 					created: true,
@@ -977,7 +1394,7 @@ export function registerMetaEcommerceToolkit(server: McpServer) {
 					ad,
 				});
 			} catch (error) {
-				return errorResult(error);
+				return pausedCreateFailure(stage, error, adId, creativeId);
 			}
 		},
 	);
@@ -1002,12 +1419,16 @@ export function registerMetaEcommerceToolkit(server: McpServer) {
 				video_9x16_expected_width: z.number().int().positive().max(10000),
 				video_9x16_expected_height: z.number().int().positive().max(10000),
 				...websiteAdCopySchema,
+				ad_schedule_end_time: z.string().max(35).optional(),
+				known_existing_ad_id: z.string().regex(/^\d+$/).optional(),
 				confirmation: z.literal(META_ECOMMERCE_AD_CREATE_CONFIRMATION),
 			}),
 		},
 		async (args) => {
 			try {
-				await assertSalesAdsetForCreation(args.adset_id);
+				if (args.known_existing_ad_id) throw new Error(`Ad ${args.known_existing_ad_id} was supplied as existing. Inspect it by ID, not via create.`);
+				const cutoff = args.ad_schedule_end_time === undefined ? undefined : normalizeMetaAdCutoff(args.ad_schedule_end_time);
+				const { campaign } = await assertSalesAdsetForCreation(args.adset_id, args.destination_url);
 				await assertOwnedPage(args.page_id);
 				await assertOwnedVideo(args.video_4x5_id, {
 					title: args.video_4x5_expected_name,
@@ -1023,8 +1444,8 @@ export function registerMetaEcommerceToolkit(server: McpServer) {
 					width: args.video_9x16_expected_width,
 					height: args.video_9x16_expected_height,
 				});
-				await refuseDuplicateAdName(args.name);
 				const tracking = buildMetaDestination(args.destination_url, args.utm);
+				await refuseDuplicateAdName(args.name, cutoff ? { adsetId: args.adset_id, videoIds: [args.video_4x5_id, args.video_9x16_id], destination: tracking.destinationUrl } : undefined);
 				const creative = await createWebsiteSalesPlacementCreative({
 					name: args.name,
 					pageId: args.page_id,
@@ -1038,26 +1459,21 @@ export function registerMetaEcommerceToolkit(server: McpServer) {
 					urlTags: tracking.urlTags,
 				});
 				if (!creative?.id) throw new Error("Meta did not return a creative ID.");
-				const ad = await createPausedAd(args.adset_id, args.name, String(creative.id));
+				const ad = await createPausedAd(args.adset_id, args.name, String(creative.id), cutoff, String(campaign.id));
 				const creativeVideos = Array.isArray(ad.creative?.asset_feed_spec?.videos)
 					? ad.creative.asset_feed_spec.videos
 					: [];
-				const verifiedLabels = new Set(
-					creativeVideos.flatMap((video: any) =>
-						Array.isArray(video?.adlabels)
-							? video.adlabels.map((label: any) => String(label?.name ?? ""))
-							: [],
-					),
-				);
-				const allCreativeVideosHaveIds =
-					creativeVideos.length === 2 &&
-					creativeVideos.every((video: any) => /^\d+$/.test(String(video?.video_id ?? "")));
-				if (
-					!allCreativeVideosHaveIds ||
-					!verifiedLabels.has("video_feed_4x5") ||
-					!verifiedLabels.has("video_vertical_9x16")
-				) {
-					throw new Error("Created placement ad did not verify both labeled placement videos.");
+				// Two labels alone do not verify that Meta kept the right video
+				// in each placement after the create request.
+				const matches = (label: string, videoId: string) => creativeVideos.filter((video: any) =>
+					String(video?.video_id ?? "") === videoId &&
+					Array.isArray(video?.adlabels) && video.adlabels.some((item: any) => item?.name === label)
+				).length === 1;
+				if (creativeVideos.length !== 2 ||
+					!matches("video_feed_4x5", args.video_4x5_id) ||
+					!matches("video_vertical_9x16", args.video_9x16_id) ||
+					String(creativeVideos[0]?.video_id) === String(creativeVideos[1]?.video_id)) {
+					throw new Error(`Ad ${String(ad.id)} did not verify both exact labeled placement videos. Inspect that exact ID; do not retry or activate it.`);
 				}
 				return textResult({
 					created: true,
@@ -1080,7 +1496,7 @@ export function registerMetaEcommerceToolkit(server: McpServer) {
 		"set_meta_ad_status_guarded",
 		{
 			description:
-				"Switch exactly one owned Meta ad between PAUSED and ACTIVE after exact ad/ad-set/campaign identity checks. Activation requires both parents already ACTIVE. Cannot archive or delete.",
+				"Switch exactly one owned Meta ad between PAUSED and ACTIVE after exact ad/ad-set/campaign identity checks. Activation requires both parents already ACTIVE and exact verification of a future cutoff for scheduled ads. Cannot archive or delete.",
 			inputSchema: z.object({
 				ad_id: z.string().regex(/^\d+$/),
 				expected_ad_name: z.string().trim().min(3).max(200),
@@ -1090,6 +1506,7 @@ export function registerMetaEcommerceToolkit(server: McpServer) {
 				expected_campaign_name: z.string().trim().min(3).max(200),
 				expected_current_status: z.enum(["PAUSED", "ACTIVE"]),
 				new_status: z.enum(["PAUSED", "ACTIVE"]),
+				expected_ad_schedule_end_time: z.string().max(35).optional(),
 				confirmation: z.literal(META_AD_STATUS_CONFIRMATION),
 			}),
 		},
@@ -1114,7 +1531,31 @@ export function registerMetaEcommerceToolkit(server: McpServer) {
 				if (args.new_status === "ACTIVE" && (adset.status !== "ACTIVE" || campaign.status !== "ACTIVE")) {
 					throw new Error("Ad activation requires ACTIVE campaign and ad set parents.");
 				}
+				let expectedCutoff: string | undefined;
+				if (args.new_status === "ACTIVE") {
+					expectedCutoff = args.expected_ad_schedule_end_time === undefined ? undefined : normalizeMetaAdCutoff(args.expected_ad_schedule_end_time);
+					const schedule = await readOwnedAdSchedule(args.ad_id, expectedCutoff !== undefined);
+					if (schedule.cutoff !== null && expectedCutoff === undefined) {
+						throw new Error("Scheduled ads require the exact expected ad cutoff before activation.");
+					}
+					if (expectedCutoff && !metaAdCutoffMatches(schedule.cutoff, expectedCutoff)) {
+						throw new Error("Ad cutoff changed or is unverified; activation refused.");
+					}
+				} else if (args.expected_ad_schedule_end_time !== undefined) {
+					throw new Error("Do not include a future cutoff when pausing an ad.");
+				}
 				const verified = await setMetaStatus(args.ad_id, args.new_status);
+				if (expectedCutoff) {
+					try {
+						const readback = await readOwnedAdSchedule(args.ad_id, true);
+						if (!metaAdCutoffMatches(readback.cutoff, expectedCutoff)) throw new Error("Ad cutoff changed during activation.");
+					} catch {
+						// Only the exact previously owned ad is rolled back. No parent
+						// or sibling status is touched if provider readback goes stale.
+						const rollback = await setMetaStatus(args.ad_id, "PAUSED").catch(() => null);
+						throw new Error(`Activation cutoff readback failed for ad ${args.ad_id}; rollback ${rollback?.status === "PAUSED" ? "verified PAUSED" : "not verified; inspect ad immediately"}.`);
+					}
+				}
 				if (verified.status !== args.new_status) throw new Error("Meta did not apply the requested ad status.");
 				return textResult({ changed: true, deleted: false, archived: false, ad: verified });
 			} catch (error) {
@@ -1127,14 +1568,75 @@ export function registerMetaEcommerceToolkit(server: McpServer) {
 		"inspect_meta_ecommerce_campaign_prelaunch",
 		{
 			description:
-				"Read-only pre-launch inspection of one owned Meta ecommerce sales campaign. Verifies paused state, AU website-sales ad sets, pixels, owned videos, same-site destinations and reports UTM gaps. Returns a hash-locked plan for guarded launch.",
+				"Read-only pre-launch inspection of one owned Meta ecommerce sales campaign. Verifies paused state, AU website-sales ad sets, pixels, owned videos, same-site destinations and reports UTM gaps. Returns a hash-locked plan for guarded launch; supplying both ad_id and expected_adset_id instead reads one exact Graph ad, its creative, parents and individual cutoff without publishing UI drafts. Supplying thumbnail_video_id instead verifies owned video and reports thumbnail dimensions without downloading or creating anything. Supplying paused_ad_preflight instead runs the exact ad's bounded thumbnail download and duplicate checks, without POST. Supplying inspect_existing_creative reads video IDs from the owned creative and its owned Page story. Supplying validate_existing_paused_ad instead posts only to Meta’s provider-enforced validate_only mode with an owned existing creative; it never creates or activates an ad.",
 			inputSchema: z.object({
 				campaign_id: z.string().regex(/^\d+$/),
 				expected_campaign_name: z.string().trim().min(3).max(200),
+				ad_id: z.string().regex(/^\d+$/).optional(),
+				expected_adset_id: z.string().regex(/^\d+$/).optional(),
+				thumbnail_video_id: z.string().regex(/^\d+$/).optional(),
+				inspect_existing_creative: z.object({
+					creative_id: z.string().regex(/^\d+$/), video_id: z.string().regex(/^\d+$/),
+					page_id: z.string().regex(/^\d+$/), name: z.string().trim().min(3).max(200),
+				}).optional(),
+				validate_existing_paused_ad: z.object({
+					adset_id: z.string().regex(/^\d+$/), creative_id: z.string().regex(/^\d+$/),
+					video_id: z.string().regex(/^\d+$/), name: z.string().trim().min(3).max(200),
+					destination_url: z.string().url(), ad_schedule_end_time: z.string().max(35),
+					conversion_domain_reference_ad_id: z.string().regex(/^\d+$/).optional(),
+				}).optional(),
+				paused_ad_preflight: z.object({
+					adset_id: z.string().regex(/^\d+$/), video_id: z.string().regex(/^\d+$/),
+					expected_video_title: z.string().max(255), page_id: z.string().regex(/^\d+$/),
+					name: z.string().trim().min(3).max(200), destination_url: z.string().url(), utm: z.object({
+						source: z.string().optional(), medium: z.string().optional(), campaign: z.string().optional(),
+						content: z.string().optional(), term: z.string().optional(),
+					}),
+					ad_schedule_end_time: z.string().max(35).optional(),
+					known_existing_ad_id: z.string().regex(/^\d+$/).optional(),
+				}).optional(),
 			}),
 		},
-		async ({ campaign_id, expected_campaign_name }) => {
+		async ({ campaign_id, expected_campaign_name, ad_id, expected_adset_id, thumbnail_video_id, paused_ad_preflight, validate_existing_paused_ad, inspect_existing_creative }) => {
 			try {
+				if (inspect_existing_creative) {
+					if (paused_ad_preflight || thumbnail_video_id || ad_id || expected_adset_id || validate_existing_paused_ad) return textResult({ reason: "mixed_inspection_modes" });
+					return textResult(await inspectExistingCreative(inspect_existing_creative, campaign_id, expected_campaign_name));
+				}
+				if (validate_existing_paused_ad) {
+					if (paused_ad_preflight || thumbnail_video_id || ad_id || expected_adset_id) throw new Error("Select one inspection mode.");
+					try {
+						return textResult(await validateExistingPausedAd(validate_existing_paused_ad, campaign_id, expected_campaign_name));
+					} catch {
+						return textResult({ validation_only: true, validated: false, local_scope_check_failed: true });
+					}
+				}
+				if (paused_ad_preflight) {
+					let stage = "input";
+					try {
+						if (thumbnail_video_id || ad_id || expected_adset_id) throw new Error("Select one inspection mode.");
+						const { cutoff, thumbnail } = await prepareSinglePausedMetaAd(
+							paused_ad_preflight, (next) => { stage = next; },
+							{ campaignId: campaign_id, campaignName: expected_campaign_name },
+						);
+						return textResult({
+							ok: true, created: false, activation_performed: false, read_only_checks_passed: true,
+							video_id: paused_ad_preflight.video_id, width: thumbnail.width, height: thumbnail.height, cutoff: cutoff ?? null,
+						});
+					} catch (error) {
+						return pausedCreateFailure(stage, error, paused_ad_preflight.known_existing_ad_id);
+					}
+				}
+				if (thumbnail_video_id) {
+					if (ad_id || expected_adset_id) throw new Error("Inspect an exact ad or an owned video thumbnail, not both.");
+					await assertOwnedVideo(thumbnail_video_id);
+					const { width, height } = await getOwnedVideoThumbnail(thumbnail_video_id);
+					return textResult({ video_id: thumbnail_video_id, thumbnail_available: true, width, height });
+				}
+				if (ad_id !== undefined || expected_adset_id !== undefined) {
+					if (!ad_id || !expected_adset_id) throw new Error("Exact ad inspection requires both ad_id and expected_adset_id.");
+					return textResult(await inspectExactOwnedSalesAd(ad_id, expected_adset_id, campaign_id, expected_campaign_name));
+				}
 				return textResult(await buildPreflight(campaign_id, expected_campaign_name));
 			} catch (error) {
 				return errorResult(error);

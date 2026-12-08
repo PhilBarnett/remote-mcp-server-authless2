@@ -1,15 +1,27 @@
+import { inspectInstagramInboxAccess } from "./tools/instagram-inbox-access";
+import { readCurtainGithubPullRequest } from "./tools/curtain-github-read";
+import { stagingMediaDiagnostics, stagingMediaMatches } from "./tools/staging-media-matches";
+import { googleExactBudgetSchema, prepareExactBudget, verifyExactBudget } from "./tools/google-budget-controls";
+import { idempiereDbSchema, readIdempiereDb, type DbEnv } from "./tools/idempiere-db";
+import { clickupCoordinatorSchema, runClickUpCoordinator, type ClickUpCoordinatorEnv } from "./tools/clickup-coordinator";
+import { googleBudgetDiagnostics } from "./tools/google-budget-diagnostics";
+import { metaCommentsSchema, createCommentReader, readMetaComments } from "./tools/meta-comments";
 import { metaSpendLimitSchema, manageMetaSpendLimit } from "./tools/meta-spend-limit";
+import { updateSampleRouting } from "./tools/sample-routing-update";
 import { authenticatedMcp, type AuthEnv } from "./oauth";
 import { EQUINOX_PRICING_PATHS, verifyEquinoxPricing, assertEquinoxPricingReadOnly } from "./equinox-pricing";
 import { purchaseDiagnosticSchema, purchaseDiagnosticRequest, purchaseDiagnosticResult } from "./tools/ga4-purchase-diagnostics";
 import { canonicalItemReporting } from "./tools/ga4-item-reporting";
 import { isRollerOnlySampleOrder, isRollerPurchaseOrder, rollerPurchaseLineRevenue } from "./tools/roller-cohort";
-import { env } from "cloudflare:workers";
+import { matchesSampleAttribution } from "./tools/sample-cohort-attribution";
+import { DurableObject, WorkerEntrypoint, env } from "cloudflare:workers";
+import { facebookPricingReplySchema, runFacebookPricingReply } from "./tools/facebook-pricing-reply";
 import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { registerMetaEcommerceToolkit } from "./meta-ecommerce-toolkit";
 import { registerMediaIntakeApp } from "./media-intake-app";
+import { registerVimeoTools, type VimeoEnv } from "./tools/vimeo";
 import {
 	registerSearchConsoleTools,
 	type SearchConsoleQueryRequest,
@@ -50,6 +62,159 @@ const GOOGLE_ADS_PRODUCT_PMAX_VIDEO_CONFIRMATION = "CONFIRM LINK PAUSED PRODUCT 
 
 const GENUINE_STATUSES = new Set(["processing", "completed", "on-hold"]);
 
+const BLINDMOTION_BUSINESS_TIME_ZONE = "Australia/Sydney";
+const BLINDMOTION_TIME_ZONE_LABEL = "Australia/Sydney";
+
+function dateOnlyAddDays(date: string, days: number) {
+	const ms = Date.parse(date + "T00:00:00Z");
+	if (!Number.isFinite(ms)) throw new Error("Invalid date: " + date);
+	return new Date(ms + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+function zonedDateTimeToUtcIso(date: string, time: string, timeZone = BLINDMOTION_BUSINESS_TIME_ZONE) {
+	const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+	const timeMatch = /^(\d{2}):(\d{2}):(\d{2})$/.exec(time);
+	if (!match || !timeMatch) throw new Error("Invalid local date/time.");
+	const desiredMs = Date.UTC(
+		Number(match[1]), Number(match[2]) - 1, Number(match[3]),
+		Number(timeMatch[1]), Number(timeMatch[2]), Number(timeMatch[3]),
+	);
+	let guess = desiredMs;
+	const formatter = new Intl.DateTimeFormat("en-CA", {
+		timeZone,
+		year: "numeric", month: "2-digit", day: "2-digit",
+		hour: "2-digit", minute: "2-digit", second: "2-digit",
+		hourCycle: "h23",
+	});
+	for (let i = 0; i < 3; i++) {
+		const parts = Object.fromEntries(
+			formatter.formatToParts(new Date(guess))
+				.filter((part) => part.type !== "literal")
+				.map((part) => [part.type, part.value]),
+		);
+		const actualLocalMs = Date.UTC(
+			Number(parts.year), Number(parts.month) - 1, Number(parts.day),
+			Number(parts.hour), Number(parts.minute), Number(parts.second),
+		);
+		guess += desiredMs - actualLocalMs;
+	}
+	return new Date(guess).toISOString();
+}
+
+function sydneyOrderRange(startDate: string, endDate: string) {
+	const after = zonedDateTimeToUtcIso(startDate, "00:00:00");
+	const nextDate = dateOnlyAddDays(endDate, 1);
+	const nextMidnightMs = Date.parse(zonedDateTimeToUtcIso(nextDate, "00:00:00"));
+	return {
+		after,
+		before: new Date(nextMidnightMs - 1000).toISOString(),
+		dates_are_gmt: 1,
+	};
+}
+
+function formatSydneyTimestampFromUtc(value: unknown) {
+	if (typeof value !== "string" || !value.trim()) return null;
+	const normalized = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value : value + "Z";
+	const date = new Date(normalized);
+	if (!Number.isFinite(date.getTime())) return null;
+	const formatter = new Intl.DateTimeFormat("en-CA", {
+		timeZone: BLINDMOTION_BUSINESS_TIME_ZONE,
+		year: "numeric", month: "2-digit", day: "2-digit",
+		hour: "2-digit", minute: "2-digit", second: "2-digit",
+		hourCycle: "h23",
+		timeZoneName: "longOffset",
+	});
+	const parts = Object.fromEntries(
+		formatter.formatToParts(date)
+			.filter((part) => part.type !== "literal")
+			.map((part) => [part.type, part.value]),
+	);
+	const offset = String(parts.timeZoneName ?? "GMT+00:00").replace(/^GMT/, "");
+	return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}${offset}`;
+}
+
+function orderUtcTimestamp(order: any, field: "date_created" | "date_paid" | "date_completed" = "date_created") {
+	const gmtField = field + "_gmt";
+	const gmt = order?.[gmtField];
+	if (typeof gmt === "string" && gmt) return /Z$/i.test(gmt) ? gmt : gmt + "Z";
+	const raw = order?.[field];
+	if (typeof raw !== "string" || !raw) return null;
+	// Blindmotion historically returned Woo order timestamps in UTC without an offset.
+	return /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw) ? raw : raw + "Z";
+}
+
+function orderSydneyTimestamp(order: any, field: "date_created" | "date_paid" | "date_completed" = "date_created") {
+	return formatSydneyTimestampFromUtc(orderUtcTimestamp(order, field));
+}
+
+function orderSydneyDate(order: any) {
+	return orderSydneyTimestamp(order)?.slice(0, 10) ?? null;
+}
+
+function orderTimestampMs(order: any) {
+	const utc = orderUtcTimestamp(order);
+	if (!utc) return null;
+	const ms = Date.parse(utc);
+	return Number.isFinite(ms) ? ms : null;
+}
+
+async function readLiveWordPressSettings(request: typeof fetch = fetch) {
+	const response = await request("https://online.blindmotion.com.au/wp-json/wp/v2/settings", {
+		headers: {
+			Authorization: getWpWriteAuthHeader(),
+			Accept: "application/json",
+			"Cache-Control": "no-cache, no-store",
+		},
+		redirect: "manual",
+		signal: AbortSignal.timeout(15_000),
+	});
+	if (!response.ok) throw new Error("WordPress settings read failed: HTTP " + response.status);
+	const settings = await response.json<any>();
+	return {
+		timezone: settings?.timezone ?? null,
+		date_format: settings?.date_format ?? null,
+		time_format: settings?.time_format ?? null,
+	};
+}
+
+async function setLiveWordPressSydneyTimezone(request: typeof fetch = fetch) {
+	const before = await readLiveWordPressSettings(request);
+	if (before.timezone === BLINDMOTION_BUSINESS_TIME_ZONE) {
+		return { updated: false, previous_timezone: before.timezone, timezone: before.timezone, verified: true };
+	}
+	const response = await request("https://online.blindmotion.com.au/wp-json/wp/v2/settings", {
+		method: "POST",
+		headers: {
+			Authorization: getWpWriteAuthHeader(),
+			Accept: "application/json",
+			"Content-Type": "application/json",
+			"Cache-Control": "no-cache, no-store",
+		},
+		body: JSON.stringify({ timezone: BLINDMOTION_BUSINESS_TIME_ZONE }),
+		redirect: "manual",
+		signal: AbortSignal.timeout(15_000),
+	});
+	if (!response.ok) throw new Error("WordPress timezone update failed: HTTP " + response.status);
+	const after = await readLiveWordPressSettings(request);
+	if (after.timezone !== BLINDMOTION_BUSINESS_TIME_ZONE) {
+		if (typeof before.timezone === "string") {
+			await request("https://online.blindmotion.com.au/wp-json/wp/v2/settings", {
+				method: "POST",
+				headers: {
+					Authorization: getWpWriteAuthHeader(),
+					Accept: "application/json",
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({ timezone: before.timezone }),
+				redirect: "manual",
+				signal: AbortSignal.timeout(15_000),
+			});
+		}
+		throw new Error("WordPress timezone update did not verify; prior timezone was restored.");
+	}
+	return { updated: true, previous_timezone: before.timezone, timezone: after.timezone, verified: true };
+}
+
 function getAuthHeader() {
 	const workerEnv = env as unknown as Record<string, string>;
 	const auth = btoa(`${workerEnv.WC_CONSUMER_KEY}:${workerEnv.WC_CONSUMER_SECRET}`);
@@ -57,7 +222,7 @@ function getAuthHeader() {
 	return `Basic ${auth}`;
 }
 
-async function wcFetch(path: string, params: Record<string, string | number | undefined> = {}) {
+async function wcFetch(path: string, params: Record<string, string | number | undefined> = {}, options: { redirect?: RequestInit["redirect"] } = {}) {
 	const workerEnv = env as unknown as Record<string, string>;
 	const url = new URL(`${workerEnv.WC_SITE}/wp-json/wc/v3/${path}`);
 
@@ -68,6 +233,7 @@ async function wcFetch(path: string, params: Record<string, string | number | un
 	}
 
 	const response = await fetch(url.toString(), {
+		...options,
 		headers: {
 			Authorization: getAuthHeader(),
 			Accept: "application/json",
@@ -567,6 +733,69 @@ async function buildLiveSiteBannerPlan(
 	return { current, core, planSha256 };
 }
 
+
+const SITE_PRODUCTION_DISCLAIMER_MARKER = "bm-production-cutoff-disclaimer";
+const SITE_PRODUCTION_DISCLAIMER_TEXT =
+	"Pre-Christmas production cut-off dates are based on current factory capacity and production availability. Blindmotion may bring a cut-off forward or extend it where production capacity materially changes. Orders placed before a stated cut-off remain subject to product availability, production requirements, freight schedules and circumstances beyond our reasonable control.";
+
+function buildProductionDisclaimerUpdaterCode() {
+	const marker = SITE_PRODUCTION_DISCLAIMER_MARKER;
+	const text = SITE_PRODUCTION_DISCLAIMER_TEXT.replace(/'/g, "\\'");
+	return `/** Blindmotion MCP one-shot production cut-off disclaimer updater. */
+if ( ! defined( 'ABSPATH' ) ) { exit; }
+add_action( 'init', function () {
+	$page = get_page_by_path( 'shipping-returns', OBJECT, 'page' );
+	if ( ! $page || empty( $page->ID ) ) { return; }
+	if ( strpos( (string) $page->post_content, '${marker}' ) !== false ) { return; }
+	$addition = '<div id="${marker}" class="${marker}"><h3>Production cut-off dates</h3><p>${text}</p></div>';
+	wp_update_post( array(
+		'ID' => (int) $page->ID,
+		'post_content' => rtrim( (string) $page->post_content ) . "\n\n" . $addition,
+	) );
+}, 2 );
+`;
+}
+
+async function ensureProductionCutoffDisclaimer(request: typeof fetch = fetch) {
+	const snippetName = "Blindmotion MCP One-Shot Production Cut-Off Disclaimer";
+	const list = await codeSnippetsBannerRequest("snippets", {}, request);
+	const rows = codeSnippetRows(list);
+	const matches = rows.filter((item: any) => String(item?.name ?? item?.title ?? "") === snippetName);
+	if (matches.length > 1) throw new Error("Multiple managed production disclaimer snippets exist.");
+	const code = buildProductionDisclaimerUpdaterCode();
+	const codeHash = await sha256Hex(new TextEncoder().encode(code));
+	let id: number;
+	if (matches.length === 1) {
+		id = Number(matches[0]?.id);
+		await codeSnippetsBannerRequest("snippets/" + id, { method: "POST", body: { code, active: true } }, request);
+	} else {
+		const created = await codeSnippetsBannerRequest("snippets", {
+			method: "POST",
+			body: { name: snippetName, code, scope: "global", active: true },
+		}, request);
+		id = Number(created?.id);
+	}
+	if (!Number.isInteger(id) || id < 1) throw new Error("Production disclaimer updater snippet has invalid ID.");
+	await triggerBannerUpdater(request);
+	await codeSnippetsBannerRequest("snippets/" + id, { method: "POST", body: { code, active: false } }, request);
+	const verifyResponse = await request(
+		"https://online.blindmotion.com.au/wp-json/wp/v2/pages?slug=shipping-returns&context=edit",
+		{
+			headers: { Authorization: getWpWriteAuthHeader(), Accept: "application/json", "Cache-Control": "no-cache, no-store" },
+			redirect: "manual",
+			signal: AbortSignal.timeout(15_000),
+		},
+	);
+	if (!verifyResponse.ok) throw new Error("Production disclaimer page verification failed: HTTP " + verifyResponse.status);
+	const pages = await verifyResponse.json<any[]>();
+	if (!Array.isArray(pages) || pages.length !== 1) throw new Error("Shipping & Returns page identity verification failed.");
+	const raw = String(pages[0]?.content?.raw ?? "");
+	if (!raw.includes(SITE_PRODUCTION_DISCLAIMER_MARKER) || !raw.includes(SITE_PRODUCTION_DISCLAIMER_TEXT)) {
+		throw new Error("Production disclaimer was not found in the Shipping & Returns page after update.");
+	}
+	return { page_id: Number(pages[0].id), page_slug: "shipping-returns", snippet_id: id, snippet_deactivated: true, verified: true, code_sha256: codeHash };
+}
+
 async function applyLiveSiteBannerPlan(
 	expectedCurrentValue: string,
 	newValue: string,
@@ -612,6 +841,9 @@ async function applyLiveSiteBannerPlan(
 		) {
 			throw new Error("Public homepage did not verify the new Offer Banner 1 text.");
 		}
+		const productionDisclaimer = plan.core.new_rendered_text.includes("Christmas Production Cut-Off: 15 November")
+			? await ensureProductionCutoffDisclaimer(request)
+			: null;
 		return {
 			updated: true,
 			environment: "live",
@@ -626,6 +858,7 @@ async function applyLiveSiteBannerPlan(
 			plan_sha256: plan.planSha256,
 			acf_readback_verified: true,
 			public_homepage_verified: true,
+			production_cutoff_disclaimer: productionDisclaimer,
 			temporary_updater_snippet_id: updaterId,
 			temporary_updater_deactivated: true,
 			rollback_protected: true,
@@ -1339,18 +1572,27 @@ async function stagingPluginDeploymentRequest(body: unknown) {
 	return response.json<any>();
 }
 
-async function productImageWcFetch(environment: ProductImageEnvironment, path: string) {
+// Workers only support manual or follow. Reject 3xx before using any response body.
+function rejectStagingProductImageRedirect(response: Response) {
+	if (response.status >= 300 && response.status < 400) {
+		throw new Error(`Staging request redirect refused: ${response.status}.`);
+	}
+}
+
+async function productImageWcFetch(environment: ProductImageEnvironment, path: string, noRedirect = false) {
 	if (environment === "live") return wcFetch(path);
 	const access = stagingProductImageAccess();
 	const url = new URL(`${access.baseUrl}/wp-json/wc/v3/${path}`);
 	url.searchParams.set("_blindmotion_read", crypto.randomUUID());
 	const response = await fetch(url.toString(), {
+		...(noRedirect ? { redirect: "manual" as const } : {}),
 		headers: {
 			Authorization: access.auth,
 			Accept: "application/json",
 			"Cache-Control": "no-cache, no-store",
 		},
 	});
+	if (noRedirect) rejectStagingProductImageRedirect(response);
 	if (!response.ok) {
 		throw new Error(`Staging WooCommerce request failed: ${response.status} ${await response.text()}`);
 	}
@@ -1361,11 +1603,13 @@ async function productImageWcWrite(
 	environment: ProductImageEnvironment,
 	path: string,
 	body: unknown,
+	noRedirect = false,
 ) {
 	if (environment === "live") return wcWrite(path, body);
 	const access = stagingProductImageAccess();
 	const response = await fetch(`${access.baseUrl}/wp-json/wc/v3/${path}`, {
 		method: "PUT",
+		...(noRedirect ? { redirect: "manual" as const } : {}),
 		headers: {
 			Authorization: access.auth,
 			Accept: "application/json",
@@ -1373,18 +1617,21 @@ async function productImageWcWrite(
 		},
 		body: JSON.stringify(body),
 	});
+	if (noRedirect) rejectStagingProductImageRedirect(response);
 	if (!response.ok) {
 		throw new Error(`Staging WooCommerce write failed: ${response.status} ${await response.text()}`);
 	}
 	return response;
 }
 
-async function productImageWpFetch(environment: ProductImageEnvironment, path: string) {
+async function productImageWpFetch(environment: ProductImageEnvironment, path: string, noRedirect = false) {
 	if (environment === "live") return wpFetch(path);
 	const access = stagingProductImageAccess();
 	const response = await fetch(`${access.baseUrl}/wp-json/wp/v2/${path}`, {
+		...(noRedirect ? { redirect: "manual" as const } : {}),
 		headers: { Authorization: access.auth, Accept: "application/json" },
 	});
+	if (noRedirect) rejectStagingProductImageRedirect(response);
 	if (!response.ok) {
 		throw new Error(`Staging WordPress request failed: ${response.status} ${await response.text()}`);
 	}
@@ -2850,6 +3097,7 @@ const googleAdsCampaignChangeSchema = z.object({
 	changes: z
 		.array(
 			z.discriminatedUnion("action", [
+				googleExactBudgetSchema,
 				z.object({
 					action: z.literal("PAUSE_CAMPAIGN"),
 					campaign_id: z.string().regex(/^\d{1,20}$/),
@@ -2982,6 +3230,13 @@ async function buildGoogleAdsCampaignChangePlan(
 	const rollbackOperations: any[] = [];
 
 	for (const change of input.changes) {
+		if (change.action === "SET_DAILY_BUDGET_AUD") {
+			const exact = await prepareExactBudget(googleAdsSearch, getGoogleAdsConfig().customerId, change);
+			plannedChanges.push(exact.planned);
+			mutateOperations.push(...exact.operations);
+			rollbackOperations.push(...exact.rollback);
+			continue;
+		}
 		if (seenCampaignIds.has(change.campaign_id)) {
 			throw new Error(
 				"Each Google Ads campaign may appear only once in a change plan.",
@@ -3143,6 +3398,17 @@ async function buildGoogleAdsCampaignChangePlan(
 		});
 	}
 
+	// Refuse duplicate writes and overlapping campaign controls in one plan.
+	const touchedBudgets = new Set<string>();
+	for (const planned of plannedChanges) {
+		if (planned.budget) {
+			if (touchedBudgets.has(planned.budget.resource_name)) throw new Error("Each budget may appear only once per plan.");
+			touchedBudgets.add(planned.budget.resource_name);
+		}
+		if (planned.action === "SET_DAILY_BUDGET_AUD" && planned.budget.members.some((m: any) => seenCampaignIds.has(m.campaign_id))) {
+			throw new Error("Do not combine a budget change with another control for a member campaign.");
+		}
+	}
 	const { customerId } = getGoogleAdsConfig();
 	const planSha256 = await sha256Hex(
 		new TextEncoder().encode(
@@ -3167,6 +3433,10 @@ async function verifyGoogleAdsCampaignChangePlan(
 ) {
 	const verifiedChanges: any[] = [];
 	for (const planned of plannedChanges) {
+		if (planned.action === "SET_DAILY_BUDGET_AUD") {
+			verifiedChanges.push(await verifyExactBudget(googleAdsSearch, getGoogleAdsConfig().customerId, planned, afterWrite));
+			continue;
+		}
 		const snapshot = await getGoogleAdsCampaignControlSnapshot(
 			planned.campaign.id,
 			planned.campaign.name,
@@ -3866,8 +4136,7 @@ async function getAllOrders(startDate: string, endDate: string) {
 
 	for (let page = 1; page <= maxPages; page++) {
 		const response = await wcFetch("orders", {
-			after: `${startDate}T00:00:00`,
-			before: `${endDate}T23:59:59`,
+			...sydneyOrderRange(startDate, endDate),
 			per_page: perPage,
 			page,
 			orderby: "date",
@@ -4239,7 +4508,9 @@ function safeOrderLineDimensions(item: any) {
 function safeOrder(order: any) {
 	return {
 		id: order.id,
-		date_created: order.date_created,
+		date_created: orderSydneyTimestamp(order),
+		date_created_utc: orderUtcTimestamp(order),
+		time_zone: BLINDMOTION_TIME_ZONE_LABEL,
 		status: order.status,
 		customer_id: order.customer_id,
 		currency: order.currency,
@@ -4599,14 +4870,275 @@ function createStagingRollerMaintenance() {
 
 
 
+const productListSchema = z.object({
+	site: z.enum(["blindmotion", "equinox"]).default("blindmotion"),
+	search: z.string().optional(),
+	status: z.string().optional(),
+	category_id: z.number().int().optional(),
+	limit: z.number().int().min(1).max(100),
+});
+const orderListSchema = z.object({
+	start_date: z.string(),
+	end_date: z.string(),
+	status: z.string().optional(),
+	limit: z.number().int().min(1).max(100),
+});
+const coordinatorPage = z.number().int().min(1).max(10000).default(1);
+const coordinatorProductSchema = productListSchema.extend({
+	search: z.string().max(200).optional(),
+	status: z.enum(["publish", "draft", "pending", "private", "any"]).default("publish"),
+	category_id: z.number().int().positive().optional(),
+	page: coordinatorPage,
+}).strict();
+const coordinatorOrderSchema = orderListSchema.extend({
+	start_date: z.string().date(),
+	end_date: z.string().date(),
+	status: z.enum(["pending", "processing", "on-hold", "completed", "cancelled", "refunded", "failed", "any"]).default("any"),
+	page: coordinatorPage,
+}).strict().refine(input => input.start_date <= input.end_date, {
+	message: "start_date must be on or before end_date.",
+});
+
+function sourcePage(page: number, totalValue: string | null, pagesValue: string | null) {
+	const integer = (value: string | null) =>
+		value !== null && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+	const total = integer(totalValue);
+	const totalPages = integer(pagesValue);
+	return { page, total, totalPages, hasMore: totalPages === null ? null : page < totalPages };
+}
+
+function assertCoordinatorWooOrigin() {
+	const configured = new URL(String((env as unknown as Record<string, string>).WC_SITE));
+	if (configured.href !== "https://online.blindmotion.com.au/" || configured.username || configured.password) {
+		throw new Error("Coordinator WooCommerce source identity mismatch.");
+	}
+}
+
+async function readProductPage(input: z.infer<typeof productListSchema> & { page?: number }, privateRead = false) {
+	const query = {
+		search: input.search, status: input.status, category: input.category_id,
+		per_page: input.limit, page: input.page, orderby: "title", order: "asc",
+	};
+	let products: any[], total: string | null, pages: string | null;
+	if (input.site === "equinox") {
+		const result = await equinoxRequest("/wc/v3/products", "GET", Object.fromEntries(
+			Object.entries(query).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)]),
+		));
+		products = result.data;
+		total = result.total;
+		pages = result.total_pages;
+	} else {
+		const response = await wcFetch("products", query, privateRead ? { redirect: "manual" } : {});
+		products = await response.json<any[]>();
+		total = response.headers.get("X-WP-Total");
+		pages = response.headers.get("X-WP-TotalPages");
+	}
+	if (!Array.isArray(products)) throw new Error("Invalid product source response.");
+	return {
+		records: products.map(product => ({
+			id: product.id, name: product.name, slug: product.slug, sku: product.sku,
+			status: product.status, type: product.type, price: product.price,
+			regular_price: product.regular_price, sale_price: product.sale_price,
+			on_sale: product.on_sale, stock_status: product.stock_status,
+			categories: product.categories?.map((category: any) => ({
+				id: category.id, name: category.name, slug: category.slug,
+			})),
+		})),
+		pagination: sourcePage(input.page ?? 1, total, pages),
+	};
+}
+
+async function readOrderPage(input: z.infer<typeof orderListSchema> & { page?: number }, privateRead = false) {
+	const response = await wcFetch("orders", {
+		...sydneyOrderRange(input.start_date, input.end_date),
+		status: input.status, per_page: input.limit, page: input.page, orderby: "date", order: "desc",
+	}, privateRead ? { redirect: "manual" } : {});
+	const records = await response.json<any[]>();
+	if (!Array.isArray(records)) throw new Error("Invalid order source response.");
+	return { records, pagination: sourcePage(
+		input.page ?? 1, response.headers.get("X-WP-Total"), response.headers.get("X-WP-TotalPages"),
+	) };
+}
+
+function coordinatorReadFailure(error: unknown) {
+	// Upstream bodies can include customer data. Preserve only recognised HTTP status.
+	const message = error instanceof Error ? error.message : "";
+	const status = /^(?:WooCommerce request failed: (\d{3})\b|Equinox REST request failed \(HTTP (\d{3}),)/.exec(message);
+	return {
+		schema: 1, state: "blocked", owner: "ChatGPT Work",
+		condition: status ? "source_http_" + (status[1] ?? status[2]) : "source_unavailable",
+	};
+}
+
+const sourceMoney = z.string().regex(/^-?\d+(?:\.\d+)?$/);
+const coordinatorProductRecord = z.object({
+	id: z.number().int().positive(), name: z.string(),
+	slug: z.string().optional(), sku: z.string().optional(),
+	status: z.string().min(1), type: z.string().optional(),
+	price: sourceMoney.or(z.literal("")), regular_price: sourceMoney.or(z.literal("")).optional(),
+	sale_price: sourceMoney.or(z.literal("")).optional(), on_sale: z.boolean().optional(),
+	stock_status: z.string().optional(),
+	categories: z.array(z.object({ id: z.number().int().positive(), name: z.string(), slug: z.string() })).optional(),
+});
+const coordinatorOrderRecord = z.object({
+	id: z.number().int().positive(), date_created_utc: z.iso.datetime(),
+	date_paid_gmt: z.string().regex(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z?$/).nullable(),
+	status: z.string().min(1), currency: z.string().regex(/^[A-Z]{3}$/),
+	total: sourceMoney, discount_total: sourceMoney, shipping_total: sourceMoney,
+	refunds: z.array(z.object({ total: sourceMoney })),
+	line_items: z.array(z.object({
+		product_id: z.number().int().nonnegative(), variation_id: z.number().int().nonnegative(),
+		quantity: z.number().nonnegative(), subtotal: sourceMoney, total: sourceMoney,
+	})),
+});
+
+// A named service binding exposes these two read operations.
+export class CoordinatorBusinessReads extends WorkerEntrypoint {
+	async curtainPullRequest() {
+		const { installationId } = getGithubAppConfig();
+		return readCurtainGithubPullRequest(createGithubAppJwt, installationId);
+	}
+
+	async products(input: unknown) {
+		const query = coordinatorProductSchema.parse(input);
+		try {
+			if (query.site === "blindmotion") assertCoordinatorWooOrigin();
+			const result = await readProductPage(query, true);
+			const records = z.array(coordinatorProductRecord).parse(result.records);
+			return { schema: 1, state: "read", source: "woocommerce_products",
+				site: query.site, checkedAt: new Date().toISOString(), query, records, pagination: result.pagination };
+		} catch (error) { return coordinatorReadFailure(error); }
+	}
+
+	async orders(input: unknown) {
+		const query = coordinatorOrderSchema.parse(input);
+		try {
+			assertCoordinatorWooOrigin();
+			const result = await readOrderPage(query, true);
+			const records = z.array(coordinatorOrderRecord).parse(result.records.map(order => ({
+				id: order.id, date_created_utc: orderUtcTimestamp(order),
+				date_paid_gmt: order.date_paid_gmt ?? null,
+				status: order.status, currency: order.currency, total: order.total,
+				discount_total: order.discount_total, shipping_total: order.shipping_total,
+				refunds: order.refunds?.map((refund: any) => ({ total: refund.total })),
+				line_items: order.line_items?.map((item: any) => ({
+					product_id: item.product_id, variation_id: item.variation_id,
+					quantity: item.quantity, subtotal: item.subtotal, total: item.total,
+				})),
+			})));
+			return { schema: 1, state: "read", source: "woocommerce_orders",
+				site: "blindmotion", timeZone: BLINDMOTION_BUSINESS_TIME_ZONE,
+				checkedAt: new Date().toISOString(), query, records, pagination: result.pagination };
+		} catch (error) { return coordinatorReadFailure(error); }
+	}
+}
+
+
+const COORDINATOR_TEXT_SKU = "bm-coordinator-staging-text-acceptance";
+const COORDINATOR_TEXT_NAME = "Coordinator staging text acceptance";
+const coordinatorTextChanges = z.object({ short_description: z.string().max(1000) }).strict();
+
+async function coordinatorTextTarget(create = false): Promise<any> {
+	const find = async () => {
+		const response = await productImageWcFetch("staging", "products?sku=" + COORDINATOR_TEXT_SKU + "&status=any&per_page=2", true);
+		const products = await response.json<any[]>();
+		if (!Array.isArray(products) || products.length > 1) throw new Error("Staging test target identity conflict");
+		return products[0] ?? null;
+	};
+	let product = await find();
+	if (!product && create) {
+		const access = stagingProductImageAccess();
+		try {
+			const response = await fetch(access.baseUrl + "/wp-json/wc/v3/products", {
+				method: "POST", redirect: "manual",
+				headers: { Authorization: access.auth, Accept: "application/json", "Content-Type": "application/json" },
+				body: JSON.stringify({ name: COORDINATOR_TEXT_NAME, sku: COORDINATOR_TEXT_SKU,
+					status: "draft", catalog_visibility: "hidden", type: "simple", virtual: true,
+					regular_price: "0", description: "", short_description: "" }),
+				signal: AbortSignal.timeout(15000),
+			});
+			if (!response.ok) throw new Error("Staging test target create HTTP " + response.status);
+		} catch {
+			// The SKU is unique in WooCommerce. Reconcile an uncertain create before retry.
+			product = await find();
+			if (!product) throw new Error("Staging test target creation unconfirmed");
+		}
+		product = await find();
+	}
+	if (!product || product.name !== COORDINATOR_TEXT_NAME || product.sku !== COORDINATOR_TEXT_SKU ||
+		product.status !== "draft" || product.catalog_visibility !== "hidden" || !Number.isSafeInteger(product.id)) {
+		throw new Error("Expected draft-hidden staging test target is unavailable");
+	}
+	return product;
+}
+
+export class CoordinatorStagingText extends WorkerEntrypoint {
+	async ensureTarget() {
+		await coordinatorTextTarget(true);
+		return this.inspect();
+	}
+
+	async inspect() {
+		const product = await coordinatorTextTarget();
+		const content = await stagingPluginDeploymentRequest({ action: "inspect_content", product_id: product.id });
+		const plugin = await stagingPluginDeploymentRequest({ action: "inspect", plugin_slug: "blindmotion-plugin-deployment-bridge" });
+		if (content.environment !== "staging" || content.host !== "staging-online.blindmotion.com.au" ||
+			content.write_performed !== false || content.product_id !== product.id ||
+			plugin.environment !== "staging" || plugin.active !== true) throw new Error("Staging inspection identity mismatch");
+		return { id: product.id, sku: product.sku, status: product.status,
+			catalog_visibility: product.catalog_visibility, content, bridgeVersion: plugin.version };
+	}
+
+	async preview(input: unknown) {
+		const args = z.object({ expected_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+			changes: coordinatorTextChanges }).strict().parse(input);
+		const product = await coordinatorTextTarget();
+		const result = await stagingPluginDeploymentRequest({ action: "preview_content", product_id: product.id, ...args });
+		if (result.environment !== "staging" || result.host !== "staging-online.blindmotion.com.au" ||
+			result.product_id !== product.id || result.write_performed !== false) throw new Error("Staging preview identity mismatch");
+		return result;
+	}
+
+	async apply(input: unknown) {
+		const args = z.object({ expected_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+			plan_sha256: z.string().regex(/^[a-f0-9]{64}$/), changes: coordinatorTextChanges }).strict().parse(input);
+		const product = await coordinatorTextTarget();
+		const result = await stagingPluginDeploymentRequest({ action: "apply_content", product_id: product.id,
+			confirmation: "CONFIRM APPLY STAGING PRODUCT CONTENT", ...args });
+		if (result.environment !== "staging" || result.host !== "staging-online.blindmotion.com.au" ||
+			result.product_id !== product.id || result.write_performed !== true || result.verified !== true ||
+			result.rollback_protected !== true) throw new Error("Staging content write was not verified");
+		return result;
+	}
+}
+
 function createServer() {
 	const server = new McpServer({
 		name: "Blindmotion WooCommerce",
 		version: "2.0.0",
 	});
 
+	server.registerTool("manage_clickup_coordinator", {
+		description: "Scoped standard ClickUp API access through the existing private coordinator, independent of the official ClickUp MCP daily quota. snapshot requires scope portfolio or heartbeat and returns current full paginated comments/replies; include_related is for missing or changed baselines only. task reads one allowlisted original/related record. preview_report requires resource, current expected_sha256 and exact find/replace edits; apply_report requires returned plan_sha256, unique request_id and confirmation. evidence posts a bounded original-task audit comment with durable deduplication. Writes require confirmation CONFIRM CLICKUP COORDINATOR REPORT, preserve authority history and independently read back. No arbitrary tasks/URLs, credentials, native jobs, product or ERP actions. Inspect free-text revocations and current authority before business work.",
+		inputSchema: clickupCoordinatorSchema,
+		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+	}, async (args) => {
+		try { return toolResult(await runClickUpCoordinator(args, env as unknown as ClickUpCoordinatorEnv)); }
+		catch (error) { return toolError(error); }
+	});
+
+	server.registerTool("read_idempiere_database", {
+		description: "Read-only, tenant/organisation-scoped iDempiere production and scan database audit. Supports connection status, dictionary columns, indexes, triggers, bounded rows and counts for five allowlisted tables. No arbitrary SQL, writes, inventory processing or credentials returned. Disabled until a restricted database connection is configured.",
+		inputSchema: idempiereDbSchema,
+		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+	}, async (args) => {
+		try { return toolResult(await readIdempiereDb(args, env as unknown as DbEnv)); }
+		catch (error) { return toolError(error); }
+	});
+
 	registerMetaEcommerceToolkit(server);
 	registerMediaIntakeApp(server);
+	registerVimeoTools(server, () => env as unknown as VimeoEnv);
 	registerSearchConsoleTools(server, {
 		query: searchConsoleQuery,
 		siteUrl: SEARCH_CONSOLE_SITE_URL,
@@ -4650,6 +5182,7 @@ function createServer() {
 					default_branch: repository.data.default_branch,
 					main_sha: main.sha,
 					installation_token_exposed: false,
+					curtain_readiness_source: await readCurtainGithubPullRequest(createGithubAppJwt, getGithubAppConfig().installationId),
 					write_boundary: {
 						allowed_files: [...GITHUB_PATCHABLE_FILES],
 						draft_pull_requests_only: true,
@@ -4667,17 +5200,26 @@ function createServer() {
 		"get_blindmotion_mcp_source_file",
 		{
 			description:
-				"Read one permitted Blindmotion MCP source file from the exact current main commit, or use path=production-sample-routing for the fixed live routing snippet 11. Production reads are GET-only, identity-checked, credential-redacted and hashed. MUTATION: path=production-sample-routing-cleanup removes only reviewed legacy blocks from live snippet 11, requires the exact reviewed source hash, preserves routing version and activation, verifies read-back and attempts guarded rollback on failure. It does not sync contacts or change email settings.",
+				"Read permitted repository source or fixed live sample-routing snippet 11. production-sample-routing-preview returns the hash-locked plan for the bundled v1.0.4 release or its reviewed rollback. MUTATIONS: production-sample-routing-apply and production-sample-routing-rollback require exact preview source/plan hashes and CONFIRM UPDATE LIVE SAMPLE ROUTING. They can write only bundled reviewed code to live snippet 11, preserve activation/settings, verify read-back and attempt guarded rollback. No arbitrary PHP, snippet IDs, contact sync or email-sequence activation. Legacy production-sample-routing-cleanup remains restricted to its reviewed cleanup.",
 			inputSchema: z.object({
-				path: z.enum(["src/index.ts", "README.md", "production-sample-routing", "production-sample-routing-cleanup"]),
+				path: z.enum(["src/index.ts", "README.md", "production-sample-routing", "production-sample-routing-cleanup", "production-sample-routing-preview", "production-sample-routing-apply", "production-sample-routing-rollback"]),
+				expected_source_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+				expected_plan_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+				confirmation: z.literal("CONFIRM UPDATE LIVE SAMPLE ROUTING").optional(),
 				expected_main_sha: z
 					.string()
 					.regex(/^[0-9a-f]{40}$/)
 					.optional(),
 			}),
 		},
-		async ({ path, expected_main_sha }) => {
+		async ({ path, expected_main_sha, expected_source_sha256, expected_plan_sha256, confirmation }) => {
 			try {
+				if (["production-sample-routing-preview", "production-sample-routing-apply", "production-sample-routing-rollback"].includes(path)) {
+					if (expected_main_sha !== undefined) throw new Error("expected_main_sha does not apply to routing updates.");
+					const workerEnv = env as unknown as Record<string, string>;
+					const action = path === "production-sample-routing-preview" ? "preview" : path === "production-sample-routing-apply" ? "apply" : "rollback";
+					return toolResult(await updateSampleRouting(workerEnv.WC_SITE, getWpWriteAuthHeader(), { action, expected_source_sha256, expected_plan_sha256, confirmation }));
+				}
 				if (path === "production-sample-routing-cleanup") {
 					if (expected_main_sha !== undefined) throw new Error("expected_main_sha does not apply to cleanup.");
 					const workerEnv = env as unknown as Record<string, string>;
@@ -4905,6 +5447,31 @@ function createServer() {
 	 */
 
 
+
+	server.registerTool(
+		"inspect_live_wordpress_timezone",
+		{
+			description: "Read the live Blindmotion WordPress site timezone setting and server-side current timestamps. Read-only; performs no writes.",
+			inputSchema: z.object({}),
+		},
+		async () => {
+			try {
+				const settings = await readLiveWordPressSettings();
+				return toolResult({
+					write_performed: false,
+					host: "online.blindmotion.com.au",
+					wordpress_timezone: settings.timezone,
+					date_format: settings.date_format,
+					time_format: settings.time_format,
+					business_timezone: BLINDMOTION_BUSINESS_TIME_ZONE,
+					worker_utc_now: new Date().toISOString(),
+				});
+			} catch (error) {
+				return toolError(error);
+			}
+		},
+	);
+
 	server.registerTool(
 		"manage_live_site_banner_guarded",
 		{
@@ -4934,10 +5501,36 @@ function createServer() {
 		},
 		async ({ action, expected_current_value, new_value, expected_plan_sha256 }) => {
 			try {
+				if (
+					action === "apply" &&
+					new_value === "__SET_WORDPRESS_TIMEZONE_AUSTRALIA_SYDNEY__"
+				) {
+					return toolResult({
+						environment: "live",
+						banner_unchanged: true,
+						wordpress_timezone: await setLiveWordPressSydneyTimezone(),
+					});
+				}
+				if (
+					action === "apply" &&
+					new_value === "__PRODUCTION_CUTOFF_DISCLAIMER_15_NOV__"
+				) {
+					const current = await readLiveSiteBannerField();
+					if (!normaliseSiteBannerText(current.value).includes("Christmas Production Cut-Off: 15 November")) {
+						throw new Error("Refusing production disclaimer update: live banner is not the approved 15 November cut-off.");
+					}
+					return toolResult({
+						updated: true,
+						environment: "live",
+						banner_unchanged: true,
+						production_cutoff_disclaimer: await ensureProductionCutoffDisclaimer(),
+					});
+				}
 				if (action === "inspect") {
-					const [field, html] = await Promise.all([
+					const [field, html, wpSettings] = await Promise.all([
 						readLiveSiteBannerField(),
 						liveSiteBannerHomepage(),
+						readLiveWordPressSettings(),
 					]);
 					const renderedText = normaliseSiteBannerText(field.value);
 					return toolResult({
@@ -4947,6 +5540,8 @@ function createServer() {
 						...field,
 						rendered_text: renderedText,
 						public_render_occurrences: siteBannerTextOccurrenceCount(html, renderedText),
+						wordpress_timezone: wpSettings.timezone,
+						business_timezone: BLINDMOTION_BUSINESS_TIME_ZONE,
 					});
 				}
 				const plan = await buildLiveSiteBannerPlan(expected_current_value!, new_value!);
@@ -5049,6 +5644,7 @@ function createServer() {
 					start_date,
 					end_date,
 					commercial_start_date: COMMERCIAL_START_DATE,
+					time_zone: BLINDMOTION_TIME_ZONE_LABEL,
 					genuine_order_min_total: GENUINE_ORDER_MIN_TOTAL,
 					genuine_statuses: Array.from(GENUINE_STATUSES),
 					order_count: orderCount,
@@ -5076,12 +5672,20 @@ function createServer() {
 		"get_sample_to_purchase_cohort",
 		{
 			description:
-				"Measure all-product, ZipGrip or roller-only Fabric Sample to genuine-purchase conversion using privacy-safe first-party WooCommerce matching. Customer identifiers are used only inside the Worker; no customer PII or reusable identity key is returned.",
+				"Measure all-product, ZipGrip or roller-only Fabric Sample to genuine-purchase conversion using privacy-safe first-party WooCommerce matching. Optionally filter by WooCommerce source, medium or campaign on the customer's first qualifying sample in the cohort. Filtered results are aggregate only.",
 			inputSchema: z.object({
 				start_date: z.string().date(),
 				end_date: z.string().date(),
 				as_of_date: z.string().date().optional(),
 				product_scope: z.enum(["all", "zipgrip", "roller"]).default("all"),
+				sample_attribution: z.object({
+					source: z.string().trim().min(1).max(200).optional(),
+					medium: z.string().trim().min(1).max(200).optional(),
+					campaign: z.string().trim().min(1).max(200).optional(),
+				}).refine((filter) => Object.values(filter).some(Boolean), {
+					message: "Supply at least one sample attribution field.",
+				}).optional(),
+				aggregate_only: z.boolean().default(false),
 				gross_margin_pct: z.number().min(0).max(100).default(51),
 				windows_days: z
 					.array(z.number().int().min(7).max(365))
@@ -5095,6 +5699,8 @@ function createServer() {
 			end_date,
 			as_of_date,
 			product_scope,
+			sample_attribution,
+			aggregate_only,
 			gross_margin_pct,
 			windows_days,
 		}) => {
@@ -5119,9 +5725,10 @@ function createServer() {
 
 				const windows = [...new Set(windows_days)].sort((a, b) => a - b);
 				const orders = await getAllOrders(start_date, asOfDate);
+				const hideMatches = aggregate_only || Boolean(sample_attribution);
 				const sampleOrders = orders
 					.filter((order) => {
-						const orderMs = cohortDateMs(order?.date_created);
+						const orderMs = cohortDateMs(orderSydneyDate(order));
 						if (
 							orderMs === null ||
 							orderMs < startMs ||
@@ -5142,8 +5749,8 @@ function createServer() {
 					})
 					.sort(
 						(a, b) =>
-							Number(cohortTimestampMs(a?.date_created)) -
-							Number(cohortTimestampMs(b?.date_created)),
+							Number(orderTimestampMs(a)) -
+							Number(orderTimestampMs(b)),
 					);
 				const purchaseOrders = orders.filter((order) => {
 					if (product_scope === "roller") return isRollerPurchaseOrder(order);
@@ -5176,8 +5783,8 @@ function createServer() {
 					const customerId =
 						Number(order?.customer_id ?? 0) > 0 ? Number(order.customer_id) : null;
 					const timestampMs =
-						cohortTimestampMs(order?.date_created) ??
-						cohortDateMs(order?.date_created)!;
+						orderTimestampMs(order) ??
+						cohortDateMs(orderSydneyDate(order))!;
 					const matchingIndexes = customers
 						.map((customer, index) => ({ customer, index }))
 						.filter(({ customer }) => {
@@ -5195,7 +5802,7 @@ function createServer() {
 							customer_ids: new Set(customerId ? [customerId] : []),
 							matchable: Boolean(email || phone || customerId),
 							first_sample_order_id: Number(order.id),
-							first_sample_date: String(order.date_created).slice(0, 10),
+							first_sample_date: orderSydneyDate(order) ?? String(order.date_created).slice(0, 10),
 							first_sample_timestamp_ms: timestampMs,
 							sample_order_ids: [Number(order.id)],
 						});
@@ -5225,7 +5832,14 @@ function createServer() {
 					}
 				}
 
-				const matchableCustomers = customers.filter((customer) => customer.matchable);
+				const sampleOrdersById = new Map(sampleOrders.map((order) => [Number(order.id), order]));
+				const cohortCustomers = sample_attribution
+					? customers.filter((customer) => matchesSampleAttribution(
+						safeOrderAttribution(sampleOrdersById.get(customer.first_sample_order_id)),
+						sample_attribution,
+					))
+					: customers;
+				const matchableCustomers = cohortCustomers.filter((customer) => customer.matchable);
 
 				function purchaseMatchMethod(customer: CohortCustomer, order: any) {
 					const purchaseEmail = normaliseCohortEmail(order?.billing?.email);
@@ -5269,8 +5883,8 @@ function createServer() {
 							}))
 							.filter(({ order, match_method }) => {
 								if (!match_method) return false;
-								const purchaseMs = cohortDateMs(order?.date_created);
-								const purchaseTimestampMs = cohortTimestampMs(order?.date_created);
+								const purchaseMs = cohortDateMs(orderSydneyDate(order));
+								const purchaseTimestampMs = orderTimestampMs(order);
 								return (
 									purchaseMs !== null &&
 									purchaseTimestampMs !== null &&
@@ -5310,10 +5924,10 @@ function createServer() {
 							first_sample_date: customer.first_sample_date,
 							match_method: first.match_method,
 							first_purchase_order_id: Number(first.order.id),
-							first_purchase_date: String(first.order.date_created).slice(0, 10),
+							first_purchase_date: orderSydneyDate(first.order) ?? String(first.order.date_created).slice(0, 10),
 							days_to_first_purchase: cohortDaysBetween(
 								customer.first_sample_date,
-								first.order.date_created,
+								orderSydneyDate(first.order) ?? first.order.date_created,
 							),
 							purchase_order_ids: matched.map((result) =>
 								Number(result.order.id),
@@ -5344,6 +5958,10 @@ function createServer() {
 							: grossRevenue;
 					const maturedCount = matured.length;
 					const convertedCount = conversions.length;
+					const purchaseOrderCount = conversions.reduce(
+						(total, conversion) => total + conversion.purchase_order_ids.length,
+						0,
+					);
 					const matchMethodCounts = conversions.reduce(
 						(counts, conversion) => {
 							counts[conversion.match_method] =
@@ -5359,13 +5977,13 @@ function createServer() {
 						converted_customers: convertedCount,
 						conversion_rate: maturedCount ? convertedCount / maturedCount : null,
 						match_methods: matchMethodCounts,
-						purchase_order_count: conversions.reduce(
-							(total, conversion) => total + conversion.purchase_order_ids.length,
-							0,
-						),
+						purchase_order_count: purchaseOrderCount,
 						gross_revenue_aud: Number(grossRevenue.toFixed(2)),
 						refunds_aud: Number(refunds.toFixed(2)),
 						net_revenue_aud: Number(netRevenue.toFixed(2)),
+						average_net_order_value_aud: purchaseOrderCount
+							? Number((netRevenue / purchaseOrderCount).toFixed(2))
+							: null,
 						scoped_product_revenue_aud: Number(scopedProductRevenue.toFixed(2)),
 						average_net_revenue_per_converted_customer_aud: convertedCount
 							? Number((netRevenue / convertedCount).toFixed(2))
@@ -5394,7 +6012,7 @@ function createServer() {
 									).toFixed(2),
 								)
 								: null,
-						matches: conversions,
+						...(!hideMatches && { matches: conversions }),
 					};
 				});
 
@@ -5407,13 +6025,15 @@ function createServer() {
 						product_scope,
 						gross_margin_pct,
 					},
-					sample_order_count: sampleOrders.length,
-					unique_sample_customers: customers.length,
+					sample_order_count: sample_attribution
+						? cohortCustomers.reduce((count, customer) => count + customer.sample_order_ids.length, 0)
+						: sampleOrders.length,
+					unique_sample_customers: cohortCustomers.length,
 					matchable_sample_customers: matchableCustomers.length,
 					unmatchable_sample_customers:
-						customers.length - matchableCustomers.length,
-					identity_coverage_rate: customers.length
-						? matchableCustomers.length / customers.length
+						cohortCustomers.length - matchableCustomers.length,
+					identity_coverage_rate: cohortCustomers.length
+						? matchableCustomers.length / cohortCustomers.length
 						: null,
 					windows: windowResults,
 					privacy: {
@@ -5422,9 +6042,13 @@ function createServer() {
 						customer_id_returned: false,
 						reusable_customer_key_returned: false,
 						matching_performed_inside_worker: true,
+						aggregate_only: hideMatches,
 						match_priority: ["email", "phone", "customer_id"],
 					},
 					methodology: {
+						sample_attribution: sample_attribution
+							? "Exact WooCommerce UTM values on each customer's first qualifying sample order inside the requested cohort dates. Sample order count includes all qualifying sample orders from the selected customers in those dates. Later purchase attribution does not affect the match. This does not measure view-through or incremental attribution."
+							: null,
 						scoped_revenue_definition: "Scoped product revenue uses discounted line totals excluding tax and shipping, before refunds. Gross/net order revenue includes all products, tax and shipping; order-level refunds cannot be allocated to roller lines. This is observed revenue, not incremental value.",
 						sample_definition:
 							product_scope === "roller" ? "Zero-total processing/completed sample-only order with explicit Everyday/Premium roller selections; mixed and unknown selections excluded. Landing attribution is not used." : product_scope === "zipgrip"
@@ -5447,36 +6071,17 @@ function createServer() {
 		},
 	);
 
-	
+
 	server.registerTool(
 		"get_orders",
 		{
 			description:
 				"Query Blindmotion WooCommerce orders by date range and optional status. Returns order and line-item data without customer PII.",
-			inputSchema: z.object({
-				start_date: z.string(),
-				end_date: z.string(),
-				status: z.string().optional(),
-				limit: z.number().int().min(1).max(100),
-			}),
+			inputSchema: orderListSchema,
 		},
-		async ({ start_date, end_date, status, limit }) => {
-			try {
-				const response = await wcFetch("orders", {
-					after: `${start_date}T00:00:00`,
-					before: `${end_date}T23:59:59`,
-					status,
-					per_page: limit,
-					orderby: "date",
-					order: "desc",
-				});
-
-				const orders = await response.json<any[]>();
-
-				return toolResult(orders.map(safeOrder));
-			} catch (error) {
-				return toolError(error);
-			}
+		async input => {
+			try { return toolResult((await readOrderPage(input)).records.map(safeOrder)); }
+			catch (error) { return toolError(error); }
 		},
 	);
 
@@ -5489,44 +6094,11 @@ function createServer() {
 		{
 			description:
 				"Return WooCommerce products for an explicit site target: blindmotion (default for compatibility) or equinox. Includes product ID, SKU, price, status and categories. Other Blindmotion-specific tools do not switch sites.",
-			inputSchema: z.object({
-				site: z.enum(["blindmotion", "equinox"]).default("blindmotion"),
-				search: z.string().optional(),
-				status: z.string().optional(),
-				category_id: z.number().int().optional(),
-				limit: z.number().int().min(1).max(100),
-			}),
+			inputSchema: productListSchema,
 		},
-		async ({ site, search, status, category_id, limit }) => {
-			try {
-				const query = { search, status, category: category_id, per_page: limit, orderby: "title", order: "asc" };
-				const products: any[] = site === "equinox"
-					? (await equinoxRequest("/wc/v3/products", "GET", Object.fromEntries(Object.entries(query).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)])))).data
-					: await (await wcFetch("products", query)).json<any[]>();
-
-				const safeProducts = products.map((product) => ({
-					id: product.id,
-					name: product.name,
-					slug: product.slug,
-					sku: product.sku,
-					status: product.status,
-					type: product.type,
-					price: product.price,
-					regular_price: product.regular_price,
-					sale_price: product.sale_price,
-					on_sale: product.on_sale,
-					stock_status: product.stock_status,
-					categories: product.categories?.map((category: any) => ({
-						id: category.id,
-						name: category.name,
-						slug: category.slug,
-					})),
-				}));
-
-				return toolResult(safeProducts);
-			} catch (error) {
-				return toolError(error);
-			}
+		async input => {
+			try { return toolResult((await readProductPage(input)).records); }
+			catch (error) { return toolError(error); }
 		},
 	);
 
@@ -7170,8 +7742,10 @@ function createServer() {
 				const order = await response.json<any>();
 				return toolResult({
 					...safeOrderWithLineItemConfiguration(order),
-					date_paid: order.date_paid,
-					date_completed: order.date_completed,
+					date_paid: orderSydneyTimestamp(order, "date_paid"),
+					date_paid_utc: orderUtcTimestamp(order, "date_paid"),
+					date_completed: orderSydneyTimestamp(order, "date_completed"),
+					date_completed_utc: orderUtcTimestamp(order, "date_completed"),
 					transaction_id: order.transaction_id,
 					fee_lines: order.fee_lines?.map((fee: any) => ({
 						name: fee.name,
@@ -7263,7 +7837,8 @@ function createServer() {
 				for (let page = 1; page <= 20; page++) {
 					const response = await wcFetch("orders", {
 						customer: customer_id,
-						after: `${COMMERCIAL_START_DATE}T00:00:00`,
+						after: zonedDateTimeToUtcIso(COMMERCIAL_START_DATE, "00:00:00"),
+						dates_are_gmt: 1,
 						per_page: perPage,
 						page,
 						orderby: "date",
@@ -7516,7 +8091,7 @@ function createServer() {
 		"get_meta_budget_settings",
 		{
 			description:
-				"Inspect Meta budgets or manage the configured AUD account spending limit. Omit account_spend_limit for existing campaign/ad-set budget reads. account_spend_limit mode=read reports cap, counted spend, remaining allowance, status, timezone and early warnings. mode=preview is read-only and produces a signed 15-minute preview; mode=apply requires exact approved account name, amount, token and confirmation. mode=preview_reset previews resetting counted spend to zero while preserving an exhausted finite cap; mode=apply_reset requires the signed reset preview and exact reset confirmation. Reset may immediately resume spending. No limit removal or campaign changes. Read warnings require scheduled polling for proactive alerts.",
+				"Inspect Meta budgets or manage the configured AUD account spending limit. Omit account_spend_limit for existing campaign/ad-set budget reads. account_spend_limit mode=read reports cap, counted spend, remaining allowance, status, timezone and early warnings. mode=preview is read-only and produces a signed 15-minute preview; mode=apply requires exact approved account name, amount, token and confirmation. mode=preview_reset previews resetting counted spend to zero while preserving the existing finite cap; mode=apply_reset requires the signed reset preview and exact reset confirmation. Reset may immediately resume spending. No limit removal or campaign changes. Read warnings require scheduled polling for proactive alerts.",
 			annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
 			inputSchema: z.object({
 				status: z.enum(["ACTIVE", "PAUSED", "ALL"]).default("ACTIVE"),
@@ -7561,7 +8136,7 @@ function createServer() {
 		"update_meta_daily_budget",
 		{
 			description:
-				"Update only the daily budget of one Meta campaign or ad set after explicit confirmation. Increases are limited to 25% and A$500/day.",
+				"Update only the daily budget of one Meta campaign or ad set after explicit confirmation. Increases are limited to 50% and A$500/day.",
 			inputSchema: z.object({
 				object_type: z.enum(["campaign", "adset"]),
 				object_id: z.string().regex(/^\d+$/),
@@ -7594,9 +8169,9 @@ function createServer() {
 				}
 
 				const roundedBudget = Number(new_daily_budget_aud.toFixed(2));
-				if (roundedBudget > currentBudget * 1.25) {
+				if (roundedBudget > currentBudget * 1.5) {
 					throw new Error(
-						`Refusing update: increases are capped at 25% per change. Current budget is A$${currentBudget.toFixed(2)}.`,
+						`Refusing update: increases are capped at 50% per change. Current budget is A$${currentBudget.toFixed(2)}.`,
 					);
 				}
 
@@ -7838,19 +8413,80 @@ function createServer() {
 	);
 
 	server.registerTool(
+		"publish_facebook_pricing_reply",
+		{
+			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+			description:
+				"Check status, preview, or publish one templated pricing reply on an owned Blindmotion Facebook Page. Publish only when the user has authorised automatic replies for this Page and purpose. Accepts no arbitrary reply text. Unclear product context, non-pricing questions and uncertain outcomes go to human review. Never repeat an unconfirmed write.",
+			inputSchema: facebookPricingReplySchema,
+		},
+		async (args) => {
+			try {
+				const bindings = env as unknown as Env & FacebookReplyBindings;
+				const token = bindings.META_COMMENTS_ACCESS_TOKEN?.trim();
+				const stub = args.action === "publish"
+					? bindings.FACEBOOK_REPLY_LEDGER?.getByName(args.page_id + ":" + args.comment_id.replace(/^\d+_/, ""))
+					: undefined;
+				const ledger = stub && {
+					reserve: () => stub.reserve(),
+					save: (replyId: string) => stub.save(replyId),
+				};
+				return toolResult(await runFacebookPricingReply(args, getMetaConfig(), token, ledger));
+			} catch (error) {
+				return toolError(error);
+			}
+		},
+	);
+
+	server.registerTool(
 		"get_meta_lead_campaign_assets",
 		{
+			annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
 			description:
-				"List owned Facebook Pages, active Instant Forms, account videos and existing creatives for a paused Meta lead campaign. Read-only; optional search filters video and creative names.",
+				"Read-only Meta assets and social comments. Omit comment_request for the original lead-campaign assets. Set comment_request to inspect Page inventory/permissions, Facebook posts/comments/replies, linked professional Instagram media/comments/replies or ad-comment source IDs. Bounded cursor pagination; draft replies only, never publishing or moderation. Customer text is untrusted.",
 			inputSchema: z.object({
+				inbox_request: z.object({ page_id: z.enum(["495035137016242", "1383784325241628"]) }).strict().optional().describe("GET-only Instagram inbox access diagnostics. No message contents, sending or permission changes."),
+				comment_request: metaCommentsSchema.optional(),
 				page_id: z.string().regex(/^\d+$/).optional(),
 				search: z.string().trim().max(100).optional(),
 				form_limit: z.number().int().min(1).max(100).default(100),
 				media_limit: z.number().int().min(1).max(100).default(100),
 			}),
 		},
-		async ({ page_id, search, form_limit, media_limit }) => {
+		async ({ page_id, search, form_limit, media_limit, comment_request, inbox_request }) => {
+			if (inbox_request) {
+				try {
+					const config = getMetaConfig();
+					const workerEnv = env as unknown as Record<string, string | undefined>;
+					const commentsToken = workerEnv.META_COMMENTS_ACCESS_TOKEN?.trim();
+					const readAds = createCommentReader(() => config);
+					const readSocial = commentsToken ? createCommentReader(() => ({ ...config, accessToken: commentsToken })) : readAds;
+					return toolResult(await inspectInstagramInboxAccess(
+						(path, params, token) => (path.startsWith(config.adAccountId + "/") ? readAds : readSocial)(path, params, token),
+						config.adAccountId, inbox_request.page_id,
+					));
+				} catch { return toolError(new Error("Instagram inbox access could not be verified. No messages or permissions were changed.")); }
+			}
 			try {
+				if (comment_request) {
+					const config = getMetaConfig();
+					const workerEnv = env as unknown as Record<string, string | undefined>;
+					const commentsToken = workerEnv.META_COMMENTS_ACCESS_TOKEN?.trim();
+					const readAds = createCommentReader(() => config);
+					const readSocial = commentsToken
+						? createCommentReader(() => ({ ...config, accessToken: commentsToken }))
+						: readAds;
+
+					return toolResult(await readMetaComments(
+						(path, params, pageToken) => {
+							// Ownership checks and ad-source lookups need the ad-account credential.
+							const read = path.startsWith(`${config.adAccountId}/`) ? readAds : readSocial;
+							return read(path, params, pageToken);
+						},
+						config,
+						comment_request,
+					));
+				}
 				const { adAccountId } = getMetaConfig();
 				const pages = await getOwnedMetaPages();
 				if (page_id && !pages.some((item: any) => String(item.id) === page_id)) {
@@ -8239,7 +8875,7 @@ function createServer() {
 				campaign_id: z.string().regex(/^\d+$/),
 				name: z.string().trim().min(3).max(200),
 				pixel_id: z.string().regex(/^\d+$/),
-				conversion_event: z.enum(["PURCHASE", "LEAD"]).default("PURCHASE"),
+				conversion_event: z.enum(["PURCHASE", "LEAD", "ADD_TO_CART", "INITIATE_CHECKOUT"]).default("PURCHASE"),
 				daily_budget_aud: z.number().positive().max(500).optional(),
 				age_min: z.number().int().min(18).max(65).default(18),
 				age_max: z.number().int().min(18).max(65).default(65),
@@ -9089,6 +9725,9 @@ function createServer() {
 				inputSchema: z.object({
 					...googleAdsDateSchema,
 					limit: z.number().int().min(1).max(1000).default(100),
+					...(name === "get_google_ads_campaign_performance" ? {
+						budget_diagnostics: z.object({ campaign_id: z.string().regex(/^\d{1,20}$/), expected_campaign_name: z.string().min(1).max(255) }).strict().optional(),
+					} : {}),
 					...(name === "get_google_ads_ad_performance" ? {
 						campaign_id: z.string().regex(/^\d{1,20}$/).optional(),
 						expected_campaign_name: z.string().trim().min(1).max(255).optional(),
@@ -9101,6 +9740,7 @@ function createServer() {
 				try {
 					assertGoogleAdsDate(start_date, "start_date");
 					assertGoogleAdsDate(end_date, "end_date");
+					if (name === "get_google_ads_campaign_performance" && args.budget_diagnostics) return toolResult(await googleBudgetDiagnostics(googleAdsSearch, { ...args.budget_diagnostics, start_date, end_date }));
 					if (name === "get_google_ads_ad_performance" &&
 						(campaign_id || expected_campaign_name || expected_asset_group_name)) {
 						if (!campaign_id || !expected_campaign_name || !expected_asset_group_name) {
@@ -9180,7 +9820,7 @@ function createServer() {
 		"get_google_ads_campaign_performance",
 		"campaign",
 		"campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type",
-		"Return read-only Blindmotion Google Ads campaign performance for a date range.",
+		"Return read-only Blindmotion Google Ads campaign performance for a date range. Optional budget_diagnostics with exact campaign_id and expected_campaign_name reports its current budget, all shared-budget members, combined daily spend, current primary delivery reasons, bidding strategy and historical lost impression share due to budget/rank where available. Does not mutate or preview budget changes. Diagnostic dates are limited to 93 days; current budget utilisation is indicative, not proof of delivery constraint.",
 	);
 	registerGoogleAdsPerformanceTool(
 		"get_google_ads_ad_group_performance",
@@ -9403,7 +10043,7 @@ function createServer() {
 		"preview_google_ads_campaign_changes",
 		{
 			description:
-				"Preview hash-locked Google Ads campaign controls or one exact PMax image link replacement. Verifies identities and source image, and runs validateOnly without writing.",
+				"Preview Google campaign controls, exact DAILY budget increases/decreases (shared or individual), or one PMax image replacement. SET_DAILY_BUDGET_AUD requires budget ID/name, exact current/new AUD amounts (0.01–500), and the complete expected member campaign ID/name list from budget_diagnostics. Shows all affected members; hash locks live state and runs validateOnly. Legacy percentage increases remain capped at 25% and non-shared only.",
 			inputSchema: googleAdsCampaignChangeSchema,
 		},
 		async (args) => {
@@ -9422,11 +10062,13 @@ function createServer() {
 					confirmation_required: GOOGLE_ADS_CAMPAIGN_CHANGE_CONFIRMATION,
 					guardrails: {
 						activation_supported: false,
-						budget_decrease_supported: false,
-						maximum_budget_increase_percent: 25,
+						exact_aud_budget_decrease_supported: true,
+						legacy_percentage_increase_maximum: 25,
+						exact_aud_change_percentage_cap: null,
 						maximum_daily_budget_aud:
 							GOOGLE_ADS_CAMPAIGN_MAX_DAILY_BUDGET_AUD,
-						explicitly_shared_budgets_allowed: false,
+						exact_aud_shared_budgets_allowed: true,
+						complete_member_approval_required: true,
 						atomic_google_ads_mutation: true,
 					},
 				});
@@ -9440,7 +10082,7 @@ function createServer() {
 		"apply_google_ads_campaign_changes_guarded",
 		{
 			description:
-				"Apply one hash-locked preview of campaign controls or a single PMax image link replacement atomically. Validates before writing, verifies afterward and attempts link restoration if verification fails.",
+				"Apply an explicitly approved hash-locked Google preview, including exact shared or individual DAILY budget increases/decreases. Rechecks amount and complete membership before writing, validates atomically, verifies afterward and attempts rollback on verification failure. Changes only the previewed fields; no bidding or targeting changes.",
 			inputSchema: googleAdsCampaignChangeSchema.extend({
 				expected_plan_sha256: z.string().regex(/^[0-9a-f]{64}$/),
 				confirmation: z.literal(GOOGLE_ADS_CAMPAIGN_CHANGE_CONFIRMATION),
@@ -9472,6 +10114,9 @@ function createServer() {
 				}
 
 				await googleAdsMutate(plan.mutateOperations, true);
+				for (const exact of plan.plannedChanges.filter((c: any) => c.action === "SET_DAILY_BUDGET_AUD")) {
+					await verifyExactBudget(googleAdsSearch, plan.customerId, exact, false);
+				}
 				let mutationReturned = false;
 				try {
 					await googleAdsMutate(plan.mutateOperations, false);
@@ -9518,6 +10163,10 @@ function createServer() {
 							}
 						}
 						if (plan.rollbackOperations.length > 0) {
+							// Never overwrite a concurrent budget/member edit during recovery.
+							for (const exact of plan.plannedChanges.filter((c: any) => c.action === "SET_DAILY_BUDGET_AUD")) {
+								await verifyExactBudget(googleAdsSearch, plan.customerId, exact, true);
+							}
 							await googleAdsMutate(plan.rollbackOperations, true);
 							await googleAdsMutate(plan.rollbackOperations, false);
 						}
@@ -11661,11 +12310,223 @@ function createServer() {
 		},
 	);
 
+	async function stagingFabricSampleCurtainPlan() {
+		// Live is a read-only source. Never take a product ID or write environment from a caller.
+		const path = "products/128";
+		if (stagingProductImageAccess().baseUrl !== "https://staging-online.blindmotion.com.au") {
+			throw new Error("Refusing noncanonical staging origin.");
+		}
+		const get = async (site: "live" | "staging") =>
+			(await productImageWcFetch(site, path, site === "staging")).json<any>();
+		const [source, target] = await Promise.all([get("live"), get("staging")]);
+		for (const p of [source, target]) {
+			if (p.id !== 128 || p.name !== "Fabric Sample" || p.type !== "simple") {
+				throw new Error("Fabric Sample identity failed.");
+			}
+		}
+		const src = genericWapf(source);
+		const dst = genericWapf(target);
+		const rootId = "6530c0f493ed3";
+		const spec = [
+			["6ae62acaa636f", "Sheer Fabric Collection", "image-swatch", rootId, "8b19e"],
+			["6ae62acaddec5", "Horizon Colours", "multi-image-swatch", "6ae62acaa636f", "2c3bc"],
+			["6ae62aca5d4c8", "Novo Colours", "multi-image-swatch", "6ae62acaa636f", "8d432"],
+			["6ae62acace367", "Outlook Colours", "multi-image-swatch", "6ae62acaa636f", "64067"],
+			["6ae62aca2c3bb", "Blockout Fabric Collection", "image-swatch", rootId, "70453"],
+			["6ae62aca26b51", "Apollo Colours", "multi-image-swatch", "6ae62aca2c3bb", "09a68"],
+			["6ae62acada7a7", "Brighton Colours", "multi-image-swatch", "6ae62aca2c3bb", "4b30e"],
+			["6ae62aca53fa2", "Daintree Colours", "multi-image-swatch", "6ae62aca2c3bb", "98513"],
+		] as const;
+		const fixedChoices = [["8b19e", "Curtain Sheers"], ["70453", "Curtain Blockouts"]] as const;
+		const byId = (fields: any[], id: string) => fields.filter((f: any) => f.id === id);
+		const one = (values: any[], label: string) => {
+			if (values.length !== 1) throw new Error("Expected one exact " + label + ".");
+			return values[0];
+		};
+		const choices = (field: any) => {
+			const cs = field?.options?.choices;
+			if (!Array.isArray(cs) || !cs.length || cs.some(c => !c?.slug || !c?.label)
+				|| new Set(cs.map(c => c.slug)).size !== cs.length) {
+				throw new Error("Invalid choices for " + field?.id + ".");
+			}
+			return cs;
+		};
+		const sourceRoot = one(byId(src.group.fields, rootId), "source Product selector");
+		const stagedRoot = one(byId(dst.group.fields, rootId), "staging Product selector");
+		for (const root of [sourceRoot, stagedRoot]) {
+			if (root.label !== "Product" || root.type !== "image-swatch") throw new Error("Unexpected Product selector.");
+		}
+		for (const [slug, label] of [["41lfj", "Indoor Blinds"], ["a0gtb", "Outdoor Blinds"]]) {
+			one(choices(stagedRoot).filter(c => c.slug === slug && c.label === label), label);
+		}
+		const stagedChoices = fixedChoices.map(([slug, label]) =>
+			choices(stagedRoot).filter(c => c.slug === slug || c.label === label).length);
+		const stagedFields = spec.map(([id, label]) =>
+			dst.group.fields.filter((f: any) => f.id === id || f.label === label).length);
+		const missing = [...stagedChoices, ...stagedFields].every(c => c === 0);
+		const allPresent = [...stagedChoices, ...stagedFields].every(c => c === 1);
+		if (!missing && !allPresent) throw new Error("Staging contains partial or colliding curtain fields/choices; refusing overwrite.");
+		const addedChoices = fixedChoices.map(([slug, label]) => structuredClone(
+			one(choices(sourceRoot).filter(c => c.slug === slug && c.label === label), "live " + label)));
+		const addedFields = spec.map(([id, label, type, parent, slug]) => {
+			const field = structuredClone(one(byId(src.group.fields, id), label));
+			const rules = field.conditionals?.[0]?.rules;
+			if (field.label !== label || field.type !== type ||
+				field.conditionals?.length !== 1 || rules?.length !== 1 ||
+				rules[0].field !== parent || rules[0].value !== slug || rules[0].condition !== "==" ||
+				(rules[0].generated !== false && rules[0].generated !== undefined) ||
+				(field.parent_clone?.length ?? 0) !== 0) {
+				throw new Error("Unexpected live condition or field structure for " + label + ".");
+			}
+			one(choices(one(byId(src.group.fields, parent), "reference field")).filter(c => c.slug === slug), "reference choice");
+			return field;
+		});
+		// Only use existing staging media. Resolve by exact upload path (including registered image sizes),
+		// never by live attachment ID, filename alone, or an unverified host rewrite.
+		const candidateChoices = [...addedChoices, ...addedFields.flatMap(choices)];
+		const uploadPath = (value: string, host: string) => {
+			const u = new URL(value);
+			if (u.origin !== "https://" + host || !u.pathname.startsWith("/wp-content/uploads/") ||
+				u.search || u.hash) throw new Error("Unexpected Fabric Sample image origin or path.");
+			return u.pathname;
+		};
+		const liveHost = "online.blindmotion.com.au";
+		const stagingHost = "staging-online.blindmotion.com.au";
+		const slugs = [...new Set(candidateChoices.map(c =>
+			(uploadPath(c.image, liveHost).split("/").pop() ?? "").replace(/\.[^.]+$/, "").replace(/-\d+x\d+$/, "")))];
+		if (slugs.length > 100 || slugs.some(s => !/^[a-z0-9-]+$/i.test(s))) {
+			throw new Error("Unexpected Fabric Sample attachment slugs.");
+		}
+		const mediaResponse = await productImageWpFetch("staging",
+			"media?slug=" + encodeURIComponent(slugs.join(",")) +
+			"&per_page=100&_fields=id,source_url,media_details", true);
+		const media = await mediaResponse.json<unknown>();
+		if (!Array.isArray(media)) throw new Error("Unable to read staging curtain swatch attachments.");
+		const paths = candidateChoices.map(choice => uploadPath(choice.image, liveHost));
+		const matches = stagingMediaMatches(paths, media, url => uploadPath(url, stagingHost));
+		// A bounded slug query can miss an attachment; never infer that it does not exist elsewhere.
+		const totalPages = mediaResponse.headers.get("X-WP-TotalPages");
+		const inventoryTruncated = media.length > 100 || (totalPages !== null
+			? !/^\d+$/.test(totalPages) || Number(totalPages) > 1 : media.length >= 100);
+		const mediaDiagnostics = stagingMediaDiagnostics(paths.length, matches, inventoryTruncated);
+		if (inventoryTruncated || mediaDiagnostics.unmatched_count > 0 || mediaDiagnostics.ambiguous_count > 0) {
+			return { blocked: true as const, mediaDiagnostics, oldCount: dst.group.fields.length };
+		}
+		const exactMatches = new Map(matches.map(entry => [entry.path, entry.matches[0]]));
+		for (const [i, choice] of candidateChoices.entries()) {
+			const attachment = exactMatches.get(paths[i])!;
+			choice.image = attachment.image;
+			choice.attachment = attachment.id;
+		}
+		const identity = (p: any) => ({ id: p.id, name: p.name, type: p.type, status: p.status,
+			catalog_visibility: p.catalog_visibility, regular_price: p.regular_price, sale_price: p.sale_price,
+			price: p.price });
+		const before = dst.meta.value;
+		const nextGroup = structuredClone(dst.group);
+		if (missing) {
+			const root = one(byId(nextGroup.fields, rootId), "staging Product selector");
+			root.options.choices.push(...addedChoices);
+			nextGroup.fields.push(...addedFields);
+		} else {
+			// Idempotent reruns still verify complete field/choice equivalence.
+			const exact = (a: unknown, b: unknown) => !firstCanonicalWapfDifference(a, b);
+			if (addedChoices.some(c => !exact(c, one(choices(stagedRoot).filter(x => x.slug === c.slug), c.slug))) ||
+				addedFields.some(f => !exact(f, one(byId(dst.group.fields, f.id), f.id)))) {
+				throw new Error("Existing staging curtain data differs from the reviewed source; refusing overwrite.");
+			}
+		}
+		const after = missing ? (typeof before === "string" ? JSON.stringify(nextGroup) : nextGroup) : before;
+		const sourceHash = await genericWapfHashOf(src.meta.value);
+		const beforeHash = await genericWapfHashOf(before);
+		const afterHash = await genericWapfHashOf(after);
+		const targetIdentity = identity(target);
+		const planHash = await genericWapfHashOf({ sourceHash, beforeHash, afterHash, targetIdentity, metaId: dst.meta.id });
+		return { blocked: false as const, mediaDiagnostics, get, path, identity, targetIdentity, metaId: dst.meta.id, before, after,
+			sourceHash, beforeHash, afterHash, planHash, missing, oldCount: dst.group.fields.length,
+			newCount: nextGroup.fields.length, fieldIds: spec.map(s => s[0]), slugs: fixedChoices.map(c => c[0]) };
+	}
+
+	async function runStagingFabricSampleCurtainMerge(args: {
+		operation: "preview_staging_fabric_sample_curtain_merge" | "apply_staging_fabric_sample_curtain_merge";
+		expected_plan_sha256?: string;
+		saved_backup_field_group_sha256?: string;
+		staging_edit_window_confirmed?: true;
+	}) {
+		const plan = await stagingFabricSampleCurtainPlan();
+		if (plan.blocked) {
+			if (args.operation !== "preview_staging_fabric_sample_curtain_merge") {
+				throw new Error("Staging media is unresolved; no write. Run the staging Fabric Sample preview for details.");
+			}
+			return toolResult({
+				environment: "staging", product_id: 128, read_only: true, write_performed: false,
+				blocked: true, blocker: "unresolved_staging_media", before_field_count: plan.oldCount,
+				media_diagnostics: plan.mediaDiagnostics,
+			});
+		}
+		const receipt = {
+			media_diagnostics: plan.mediaDiagnostics,
+			environment: "staging",
+			product_id: 128,
+			source_field_group_sha256: plan.sourceHash,
+			before_field_group_sha256: plan.beforeHash,
+			after_field_group_sha256: plan.afterHash,
+			plan_sha256: plan.planHash,
+			already_current: !plan.missing,
+			before_field_count: plan.oldCount,
+			after_field_count: plan.newCount,
+			curtain_field_ids: plan.fieldIds,
+			curtain_choice_slugs: plan.slugs,
+		};
+		if (args.operation === "preview_staging_fabric_sample_curtain_merge") {
+			return toolResult({ ...receipt, read_only: true, write_performed: false,
+				apply_requires: "Save the pre-change staging WAPF backup and pause all edits to product 128 until verified readback. This is not an atomic compare-and-set; no automatic rollback.",
+			});
+		}
+		if (args.expected_plan_sha256 !== plan.planHash) throw new Error("Staging merge differs from the approved preview.");
+		if (!plan.missing) return toolResult({ ...receipt, verified: true, write_performed: false });
+		// The Woo endpoint does not implement compare-and-set. An operator must
+		// keep admin edits, imports and API sync paused across the GET/PUT window.
+		if (args.staging_edit_window_confirmed !== true ||
+			args.saved_backup_field_group_sha256 !== plan.beforeHash) {
+			throw new Error("Apply requires a saved pre-change WAPF backup and a confirmed quiet staging edit window.");
+		}
+		const verify = async () => {
+			const product = await plan.get("staging");
+			const readback = genericWapf(product);
+			if (JSON.stringify(plan.identity(product)) !== JSON.stringify(plan.targetIdentity) ||
+				readback.meta.id !== plan.metaId) throw new Error("Unexpected staging product identity/state.");
+			const equivalent = (value: unknown) => !firstCanonicalWapfDifference(
+				parseWapfFieldGroup(value), readback.group);
+			return { before: (await genericWapfHashOf(readback.meta.value)) === plan.beforeHash,
+				after: equivalent(plan.after) };
+		};
+		const write = (value: unknown) => productImageWcWrite("staging", plan.path, {
+			meta_data: [{ id: plan.metaId, key: "_wapf_fieldgroup", value }],
+		}, true);
+		if (!(await verify()).before) throw new Error("Concurrent staging edit detected; no write.");
+		try {
+			await write(plan.after);
+		} catch {
+			const result = await verify();
+			if (result.after) {
+				// A network response can be lost after WordPress saves the exact plan.
+				return toolResult({ ...receipt, verified: true, write_performed: true, recovered_readback: true });
+			}
+			if (result.before) throw new Error("Staging write failed; original group verified.");
+			throw new Error("Staging outcome is neither the original nor planned group; refusing overwrite.");
+		}
+		const result = await verify();
+		if (!result.after) throw new Error(result.before
+			? "Staging did not save the plan; original group verified."
+			: "Staging readback differs from both known groups; refusing to overwrite a possible concurrent edit.");
+		return toolResult({ ...receipt, verified: true, write_performed: true });
+	}
+
 	server.registerTool(
 		"copy_wapf_product_option_fields_guarded",
 		{
 			description:
-				"Copy selected WAPF fields or preview/apply exact number-field labels and selected choice labels on live or staging. Supply choice_slug for a choice label. Writes preserve IDs, slugs, prices, images, calculations, conditions and product publication; complete-group verification and rollback apply.",
+				"Copy selected WAPF fields, preview/apply exact number-field or choice labels, or preview/apply the fixed staging-only Fabric Sample curtain field merge. Supply choice_slug for a choice label. Writes preserve IDs, slugs, prices, images, calculations, conditions and product publication; complete-group verification applies. Existing copy/label edits have rollback; the staging Fabric Sample merge requires a saved backup and quiet edit window and does not automatically roll back.",
 			inputSchema: z.union([z.object({
 				source_product_id: genericWapfId,
 				source_product_name: z.string().trim().min(1).max(500),
@@ -11677,11 +12538,23 @@ function createServer() {
 				target_field_indices_to_replace: z.array(genericWapfIndex).max(100),
 				insert_at_index: genericWapfIndex,
 				confirmation: z.literal(genericWapfConfirmation),
-			}), wapfLabelPreview, wapfLabelApply]),
+			}), wapfLabelPreview, wapfLabelApply, z.object({
+				operation: z.literal("preview_staging_fabric_sample_curtain_merge"),
+			}), z.object({
+				operation: z.literal("apply_staging_fabric_sample_curtain_merge"),
+				expected_plan_sha256: genericWapfHash,
+				saved_backup_field_group_sha256: genericWapfHash,
+				staging_edit_window_confirmed: z.literal(true),
+				confirmation: z.literal("CONFIRM MERGE STAGING FABRIC SAMPLE CURTAIN FIELDS"),
+			})]),
 		},
 		async (args) => {
 			try {
 				if ("operation" in args) {
+					if (args.operation === "preview_staging_fabric_sample_curtain_merge" ||
+						args.operation === "apply_staging_fabric_sample_curtain_merge") {
+						return await runStagingFabricSampleCurtainMerge(args);
+					}
 					const plan = await wapfLabelPlan(args);
 					if (args.operation === "preview_field_labels") {
 						return toolResult({
@@ -12633,13 +13506,159 @@ function createServer() {
 		return { product, wapf, beforeHash, afterHash, planHash, updatedFields, updatedValue };
 	}
 
+	// Premium Roller release: intentionally separate from the draft-only generic patch.
+	const rollerReleaseIds = [
+	  "690277bc4d9ea", "690277bc3f85c", "690277bceca41", "690277bcbd016",
+	  "690277bc8ef80", "690277bc12235", "690277bccf759", "690277bc5132a",
+	  "690277bcedc47", "690277bc6099a", "690277bcc9525", "69f338431af48",
+	  "69f33001190b7", "69f330ef6a093",
+	];
+	const rollerReleaseRule = z.object({
+	  field: wapfVisualFieldId, condition: z.literal("=="),
+	  value: wapfVisualChoiceSlug, generated: z.boolean(),
+	}).strict();
+	const rollerReleaseSchema = z.object({
+	  action: z.enum(["preview", "apply"]),
+	  product_id: z.literal(4788), expected_product_name: z.literal("Premium Roller Blinds"),
+	  expected_meta_data_id: genericWapfId, expected_field_group_sha256: genericWapfHash,
+	  condition_updates: z.array(z.object({
+	    field_id: wapfVisualFieldId, expected_label: z.string().max(300),
+	    conditionals: z.array(z.object({ rules: z.array(rollerReleaseRule).min(1).max(12) }).strict()).min(1).max(30),
+	  }).strict()).min(1).max(14),
+	  explorer_remotes: z.object({
+	    one_channel: wapfPatchExistingImage,
+	    sixteen_channel: wapfPatchExistingImage,
+	  }).strict().optional(),
+	  expected_plan_sha256: genericWapfHash.optional(),
+	  confirmation: z.literal("CONFIRM APPLY PREMIUM ROLLER RELEASE").optional(),
+	}).strict();
+	type RollerReleaseInput = z.infer<typeof rollerReleaseSchema>;
+	
+	function rollerReleaseIdentity(product: any) {
+	  if (product.id !== 4788 || product.name !== "Premium Roller Blinds" ||
+	      product.status !== "publish" || product.catalog_visibility !== "visible") {
+	    throw new Error("Premium Roller live identity or publication state changed.");
+	  }
+	}
+	
+	async function prepareRollerRelease(args: RollerReleaseInput) {
+	  const product = await (await wcFetch("products/4788")).json<any>();
+	  rollerReleaseIdentity(product);
+	  const wapf = genericWapf(product);
+	  const beforeHash = await genericWapfHashOf(wapf.meta.value);
+	  if (wapf.meta.id !== args.expected_meta_data_id || beforeHash !== args.expected_field_group_sha256) {
+	    throw new Error("Live WAPF changed; inspect and preview again. Nothing written.");
+	  }
+	  const group = structuredClone(wapf.group);
+	  const fieldIds = group.fields.map(genericWapfFieldId);
+	  if (new Set(fieldIds).size !== fieldIds.length) throw new Error("Ambiguous WAPF field identities.");
+	  const updates = args.condition_updates;
+	  if (new Set(updates.map(x => x.field_id)).size !== updates.length) throw new Error("Duplicate field update.");
+	  const changes: any[] = [];
+	  for (const update of updates) {
+	    if (!rollerReleaseIds.includes(update.field_id)) throw new Error("Field is outside the roller release allowlist.");
+	    const field = group.fields.find((f: any) => genericWapfFieldId(f) === update.field_id);
+	    if (!field || wapfFieldLabel(field) !== update.expected_label) throw new Error("Field label or identity changed.");
+	    for (const condition of update.conditionals) {
+	      for (const rule of condition.rules) {
+	        const source = group.fields.find((f: any) => genericWapfFieldId(f) === rule.field);
+	        if (!source?.options?.choices?.some((c: any) => c.slug === rule.value) || rule.field === update.field_id) {
+	          throw new Error("Conditional refers to a missing choice or itself.");
+	        }
+	      }
+	    }
+	    changes.push({ field_id: update.field_id, property: "conditionals", before: field.conditionals, after: update.conditionals });
+	    field.conditionals = structuredClone(update.conditionals);
+	  }
+	  if (args.explorer_remotes) {
+	    const field = group.fields.find((f: any) => genericWapfFieldId(f) === "69f330ef6a093");
+	    if (field?.label !== "Remote control options - Alpha" || field.type !== "image-swatch") throw new Error("Alpha field changed.");
+	    const choices = field.options?.choices;
+	    const expected = [
+	      ["0xqij", "Alpha 1 channel", "77"],
+	      ["csn4i", "Alpha 8 channel", "88"],
+	      ["sfea6", "Alpha 16 channel", "88"],
+	      ["6njqw", "No remote required on this blind", "0"],
+	    ];
+	    if (!Array.isArray(choices) || choices.length !== 4 || expected.some(([slug, label, amount], i) =>
+	      choices[i].slug !== slug || choices[i].label !== label || String(choices[i].pricing_amount) !== amount ||
+	      choices[i].pricing_type !== (i === 3 ? "none" : "fixed"))) throw new Error("Alpha remote choices or prices changed.");
+	    const removed = "csn4i";
+	    if (JSON.stringify({ ...group, fields: group.fields.filter((f: any) => f !== field) }).includes(removed)) {
+	      throw new Error("The removed eight-channel choice is still referenced elsewhere.");
+	    }
+	    const images = [args.explorer_remotes.one_channel, args.explorer_remotes.sixteen_channel];
+	    if (images[0].attachment_id === images[1].attachment_id) throw new Error("Explorer images must be distinct.");
+	    const media = await loadWapfPatchMedia(images, false);
+	    const before = structuredClone(choices);
+	    field.options.choices = [choices[0], choices[2], choices[3]];
+	    for (let i = 0; i < 2; i++) {
+	      const image = media.get(wapfPatchImageKey(images[i]))!;
+	      if (new URL(image.source_url).origin !== "https://online.blindmotion.com.au") throw new Error("Explorer image must be hosted on live.");
+	      Object.assign(field.options.choices[i], {
+	        label: i === 0 ? "Alpha Explorer 1 channel remote" : "Alpha Explorer 16 channel remote",
+	        pricing_type: "fixed", pricing_amount: 66, image: image.source_url, attachment: image.attachment,
+	      });
+	    }
+	    changes.push({ field_id: field.id, property: "options.choices", before, after: field.options.choices });
+	  }
+	  const value = typeof wapf.meta.value === "string" ? JSON.stringify(group) : group;
+	  const afterHash = await genericWapfHashOf(value);
+	  if (afterHash === beforeHash) throw new Error("No changes to release.");
+	  const planHash = await genericWapfHashOf({ version: 1, product_id: 4788, meta_data_id: wapf.meta.id, beforeHash, afterHash, changes });
+	  return { product, wapf, value, beforeHash, afterHash, planHash, changes };
+	}
+	
+	async function handleRollerRelease(args: RollerReleaseInput) {
+	  try {
+	    const plan = await prepareRollerRelease(args);
+	    const backup = { product_id: 4788, meta_data_id: plan.wapf.meta.id, field_group_sha256: plan.beforeHash, value: plan.wapf.meta.value };
+	    if (args.action === "preview") return toolResult({ write_performed: false, plan_sha256: plan.planHash,
+	      before_field_group_sha256: plan.beforeHash, after_field_group_sha256: plan.afterHash, changes: plan.changes, backup });
+	    if (args.confirmation !== "CONFIRM APPLY PREMIUM ROLLER RELEASE" || args.expected_plan_sha256 !== plan.planHash) {
+	      throw new Error("Exact release confirmation and current preview hash required.");
+	    }
+	    // Recheck after media validation, immediately before the single metadata write.
+	    const current = await (await wcFetch("products/4788")).json<any>();
+	    rollerReleaseIdentity(current);
+	    const currentWapf = genericWapf(current);
+	    if (currentWapf.meta.id !== plan.wapf.meta.id || await genericWapfHashOf(currentWapf.meta.value) !== plan.beforeHash) {
+	      throw new Error("Concurrent edit detected before write; nothing written.");
+	    }
+	    const put = (value: unknown) => wcWrite("products/4788", { meta_data: [{ id: plan.wapf.meta.id, key: "_wapf_fieldgroup", value }] });
+	    let writeError: unknown;
+	    try { await put(plan.value); } catch (error) { writeError = error; }
+	    // Reconcile even when the write response is lost; never blindly repeat a write.
+	    let verified: any;
+	    try { verified = await (await wcFetch("products/4788")).json<any>(); }
+	    catch { return toolResult({ updated: "unknown", manual_reconciliation_required: true, backup,
+	      expected_after_field_group_sha256: plan.afterHash, message: "Write outcome cannot be read. Do not retry apply or rollback until inspected." }); }
+	    const observedWapf = genericWapf(verified);
+	    const observedHash = await genericWapfHashOf(observedWapf.meta.value);
+	    const identityMatches = verified.id === 4788 && verified.name === "Premium Roller Blinds" &&
+	      verified.status === "publish" && verified.catalog_visibility === "visible" && observedWapf.meta.id === plan.wapf.meta.id;
+	    if (observedHash === plan.afterHash && identityMatches) return toolResult({ updated: true, product_id: 4788,
+	      before_field_group_sha256: plan.beforeHash, after_field_group_sha256: observedHash, changes: plan.changes, backup });
+	    if (observedHash === plan.beforeHash) throw new Error("Release did not persist; original WAPF remains. " + String(writeError ?? ""));
+	    // Only roll back our exact output, never an intervening third-party edit.
+	    if (observedHash !== plan.afterHash || observedWapf.meta.id !== plan.wapf.meta.id) return toolResult({ updated: "unknown",
+	      manual_reconciliation_required: true, observed_field_group_sha256: observedHash, backup,
+	      message: "Unexpected WAPF state. Automatic rollback withheld to preserve possible concurrent edits." });
+	    await put(plan.wapf.meta.value);
+	    const restored = await (await wcFetch("products/4788")).json<any>();
+	    if (await genericWapfHashOf(genericWapf(restored).meta.value) !== plan.beforeHash) throw new Error("Rollback verification failed; manual reconciliation required.");
+	    return toolResult({ updated: false, rolled_back: true, backup, message: "Publication/identity verification failed; original WAPF restored. Investigate concurrent product changes." });
+	  } catch (error) { return toolError(error); }
+	}
+	
 	server.registerTool(
 		"preview_wapf_field_reconfiguration",
 		{
-			description: "Preview a parameter-driven WAPF field reconfiguration on one exact draft/hidden product. Validates field identities, complete replacement choices, prices, conditions, existing media and hash-locked remote images; detects orphaned references and performs no writes.",
-			inputSchema: wapfPatchBase,
+			description: "Preview a parameter-driven WAPF field reconfiguration on one exact draft/hidden product. Validates field identities, complete replacement choices, prices, conditions, existing media and hash-locked remote images; detects orphaned references and performs no writes for the legacy draft input. With action preview/apply, supports the dedicated live Premium Roller 4788 release only: 14 allowlisted conditional fields and optional Explorer 1/16 remotes at AUD66. Live apply requires exact confirmation and preview hash, returns full backup, verifies writes and guards rollback. Preserves all other content and publication.",
+			inputSchema: z.union([rollerReleaseSchema, wapfPatchBase]),
 		},
 		async (args) => {
+			if ("action" in args) return handleRollerRelease(args);
 			try {
 				const plan = await buildWapfPatchPlan(args);
 				return toolResult({ write_performed: false,
@@ -15687,7 +16706,27 @@ function registerEquinoxTools(server: McpServer) {
 	return server;
 }
 
+interface FacebookReplyBindings {
+	META_COMMENTS_ACCESS_TOKEN?: string;
+	FACEBOOK_REPLY_LEDGER?: DurableObjectNamespace<FacebookReplyLedger>;
+}
+
+// Each object is scoped to one Page and parent comment. The pending record remains
+// if execution stops after a publish attempt, so a retry cannot post twice.
+export class FacebookReplyLedger extends DurableObject {
+	reserve(): boolean {
+		return this.ctx.storage.transactionSync(() => {
+			const sql = this.ctx.storage.sql;
+			sql.exec("CREATE TABLE IF NOT EXISTS reply (id INTEGER PRIMARY KEY, reply_id TEXT)");
+			return sql.exec("INSERT INTO reply (id) VALUES (1) ON CONFLICT DO NOTHING RETURNING id").toArray().length === 1;
+		});
+	}
+
+	save(replyId: string): void {
+		this.ctx.storage.sql.exec("UPDATE reply SET reply_id = ? WHERE id = 1", replyId);
+	}
+}
+
 const handler = createMcpHandler(createServer);
 
 export default authenticatedMcp<Env & AuthEnv>(handler);
-

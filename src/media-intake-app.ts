@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 
-const MEDIA_INTAKE_URI = "ui://blindmotion/media-intake-v1.html";
+const MEDIA_INTAKE_URI = "ui://blindmotion/media-intake-v8.html";
 
 const MEDIA_INTAKE_HTML = `<!doctype html>
 <html>
@@ -12,189 +12,242 @@ const MEDIA_INTAKE_HTML = `<!doctype html>
 <style>
 :root{font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color-scheme:light dark}
 body{margin:0;padding:16px;background:transparent;color:CanvasText}
-.wrap{max-width:760px;margin:0 auto}
-.card{border:1px solid color-mix(in srgb,CanvasText 18%,transparent);border-radius:14px;padding:16px;background:Canvas}
-h1{font-size:20px;margin:0 0 6px}p{margin:0 0 12px;line-height:1.4}
-.actions{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}
-button,.filebtn{appearance:none;border:1px solid color-mix(in srgb,CanvasText 25%,transparent);background:ButtonFace;color:ButtonText;border-radius:9px;padding:9px 12px;font-weight:600;cursor:pointer}
-button:disabled{opacity:.5;cursor:not-allowed}.filebtn input{display:none}
-.status{font-size:13px;margin:10px 0;white-space:pre-wrap}
-.item{display:grid;grid-template-columns:1fr auto;gap:8px;padding:9px 0;border-top:1px solid color-mix(in srgb,CanvasText 12%,transparent)}
-.item:first-child{border-top:0}.name{font-size:13px;overflow-wrap:anywhere}.state{font-size:12px;opacity:.75}
-.ok{font-weight:700}.err{font-weight:700}
-small{opacity:.72;display:block;margin-top:10px}
+.wrap{max-width:760px;margin:0 auto}.card{border:1px solid color-mix(in srgb,CanvasText 18%,transparent);border-radius:14px;padding:16px;background:Canvas}
+h1{font-size:20px;margin:0 0 6px}p{margin:0 0 12px;line-height:1.45}.actions{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}
+.filebtn{display:inline-block;border:1px solid color-mix(in srgb,CanvasText 25%,transparent);background:ButtonFace;color:ButtonText;border-radius:9px;padding:9px 12px;font-weight:600;cursor:pointer}
+.filebtn input{display:none}.status{font-size:13px;margin:10px 0;white-space:pre-wrap;line-height:1.45}
+.destination{display:flex;gap:8px;align-items:center;margin:12px 0}.destination select{border:1px solid color-mix(in srgb,CanvasText 25%,transparent);border-radius:8px;padding:7px;background:Canvas;color:CanvasText}
+.item{display:grid;grid-template-columns:1fr auto;gap:8px;padding:8px 0;border-top:1px solid color-mix(in srgb,CanvasText 12%,transparent)}
+.item:first-child{border-top:0}.name{font-size:12px;overflow-wrap:anywhere}.state{font-size:12px;opacity:.78}
+.ok{font-weight:700;opacity:1}.err{font-weight:700;opacity:1}small{opacity:.72;display:block;margin-top:12px}
 </style>
-<script src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"></script>
 </head>
 <body>
 <div class="wrap"><div class="card">
 <h1>Blindmotion Media Intake</h1>
-<p>Choose a ZIP of approved creative. Media Intake extracts MP4/MOV files, uploads each as an authorised ChatGPT file, then sends it to the Blindmotion Meta ad account. It does not activate ads or campaigns.</p>
+<p>Choose one ZIP or multiple videos. Media Intake reads MP4/MOV files locally, then sends each video directly through the guarded Blindmotion upload path. No ChatGPT file-export step is used.</p>
+<label class="destination">Destination <select id="destination"><option value="vimeo" selected>Vimeo — website video</option><option value="meta">Meta — advertising creative</option></select></label>
 <div class="actions">
-<label class="filebtn">Choose ZIP from computer<input id="localZip" type="file" accept=".zip,application/zip"></label>
-<button id="libraryBtn" type="button">Choose ZIP from ChatGPT</button>
+<label class="filebtn">Choose ZIP<input id="zipInput" type="file" accept=".zip,application/zip"></label>\n<label class="filebtn">Choose videos<input id="videoInput" type="file" accept=".mp4,.mov,video/mp4,video/quicktime" multiple></label>
 </div>
 <div id="status" class="status">Ready.</div>
 <div id="items"></div>
-<small>Video uploads use the existing guarded Meta confirmation and whole-file SHA-256 verification.</small>
+<small>Limits: 20 videos, 80 MB per video. Vimeo uploads are hidden on Vimeo, embeddable on websites and non-downloadable. This app cannot create or activate ads or campaigns.</small>
 </div></div>
 <script>
 (() => {
-  const $ = (id) => document.getElementById(id);
-  const status = $("status");
-  const items = $("items");
-  const libraryBtn = $("libraryBtn");
-  const localZip = $("localZip");
   const openai = window.openai;
+  const status = document.getElementById("status");
+  const items = document.getElementById("items");
+  const zipInput = document.getElementById("zipInput");\n  const videoInput = document.getElementById("videoInput");
+  const destination = document.getElementById("destination");
 
-  function setStatus(text){ status.textContent = text; }
-  function itemRow(name){
+  function setStatus(text){
+    status.textContent=text;
+    if(openai?.setWidgetState){
+      openai.setWidgetState({modelContent:"Blindmotion Media Intake status: "+text,privateContent:{status:text}});
+    }
+  }
+  function addItem(name){
     const row=document.createElement("div"); row.className="item";
     const n=document.createElement("div"); n.className="name"; n.textContent=name;
     const s=document.createElement("div"); s.className="state"; s.textContent="Queued";
     row.append(n,s); items.append(row); return s;
   }
-  function bytesToHex(buffer){
-    return Array.from(new Uint8Array(buffer), b => b.toString(16).padStart(2,"0")).join("");
-  }
-  function safeMetaFilename(name){
-    const ext=(name.toLowerCase().endsWith(".mov")?".mov":".mp4");
-    let stem=name.replace(/[.][^.]+$/,"").normalize("NFKD").replace(/[^A-Za-z0-9._ -]+/g,"_").replace(/^[_ .-]+|[_ .-]+$/g,"");
-    if(!stem) stem="Blindmotion_Video";
-    return (stem.slice(0,190-ext.length)+ext);
-  }
-  function titleFor(name){ return name.replace(/[.][^.]+$/,"").slice(0,250); }
-  function parseToolJson(result){
+  function parseTool(result){
     const blocks=Array.isArray(result?.content)?result.content:[];
-    const text=blocks.find(x=>x && x.type==="text")?.text;
-    if(!text) return result?.structuredContent || result || {};
-    try{return JSON.parse(text)}catch{return {message:text}}
+    const t=blocks.find(x=>x&&x.type==="text")?.text;
+    if(!t) return result?.structuredContent||result||{};
+    try{return JSON.parse(t)}catch{return {message:t}}
   }
-  async function uploadVideo(name, chunks, totalBytes, stateEl, completed){
+  function findEocd(bytes){
+    const min=Math.max(0,bytes.length-65557);
+    for(let i=bytes.length-22;i>=min;i--){
+      if(bytes[i]===0x50&&bytes[i+1]===0x4b&&bytes[i+2]===0x05&&bytes[i+3]===0x06) return i;
+    }
+    throw new Error("ZIP end-of-central-directory record not found.");
+  }
+  function u16(v,o){return v.getUint16(o,true)}
+  function u32(v,o){return v.getUint32(o,true)}
+  function parseZip(buffer){
+    const bytes=new Uint8Array(buffer), view=new DataView(buffer);
+    const eocd=findEocd(bytes);
+    const count=u16(view,eocd+10), cdOffset=u32(view,eocd+16);
+    const out=[]; let p=cdOffset; const dec=new TextDecoder();
+    for(let i=0;i<count;i++){
+      if(u32(view,p)!==0x02014b50) throw new Error("Invalid ZIP central directory.");
+      const method=u16(view,p+10), compSize=u32(view,p+20), size=u32(view,p+24);
+      const nameLen=u16(view,p+28), extraLen=u16(view,p+30), commentLen=u16(view,p+32);
+      const localOffset=u32(view,p+42);
+      const name=dec.decode(bytes.slice(p+46,p+46+nameLen));
+      if(/[.](mp4|mov)$/i.test(name)&&!/[/]$/.test(name)){
+        out.push({name,method,compSize,size,localOffset});
+      }
+      p+=46+nameLen+extraLen+commentLen;
+    }
+    return {bytes,view,entries:out};
+  }
+  async function extractEntry(zip,entry){
+    const v=zip.view,b=zip.bytes,p=entry.localOffset;
+    if(u32(v,p)!==0x04034b50) throw new Error("Invalid local ZIP header for "+entry.name);
+    const nameLen=u16(v,p+26), extraLen=u16(v,p+28);
+    const start=p+30+nameLen+extraLen, end=start+entry.compSize;
+    const compressed=b.slice(start,end);
+    if(entry.method===0) return compressed;
+    if(entry.method!==8) throw new Error("Unsupported ZIP compression method "+entry.method+" for "+entry.name);
+    if(typeof DecompressionStream!=="function") throw new Error("This browser does not support ZIP deflate decompression.");
+    const ds=new DecompressionStream("deflate-raw");
+    const ab=await new Response(new Blob([compressed]).stream().pipeThrough(ds)).arrayBuffer();
+    const out=new Uint8Array(ab);
+    if(out.length!==entry.size) throw new Error("Decompressed size mismatch for "+entry.name);
+    return out;
+  }
+  function baseName(path){return path.split("/").pop()||path}
+  function safeFilename(name){
+    const ext=/[.]mov$/i.test(name)?".mov":".mp4";
+    let stem=name.slice(0,-ext.length).normalize("NFKD").replace(/[^A-Za-z0-9._ -]+/g,"_").replace(/^[_ .-]+|[_ .-]+$/g,"");
+    if(!stem) stem="Blindmotion_Video";
+    return stem.slice(0,190-ext.length)+ext;
+  }
+  async function uploadVideo(name,bytes,state,completed){
+    if(!openai?.callTool) throw new Error("ChatGPT tool bridge unavailable.");
+    if(bytes.length>80000000) throw new Error(name+" exceeds 80 MB.");
+    const title=baseName(name).replace(/[.][^.]+$/,"").slice(0,255);
+    const filename=safeFilename(baseName(name));
+    const mime=/[.]mov$/i.test(filename)?"video/quicktime":"video/mp4";
+    const target=destination.value==="meta"?"meta":"vimeo";
+    state.textContent="Authorising "+(target==="meta"?"Meta":"Vimeo");
+    const tool=target==="meta"?"upload_meta_ad_video_from_url_guarded":"manage_vimeo_video";
+    const confirmation=target==="meta"?"CONFIRM UPLOAD META VIDEO BATCH":"CONFIRM UPLOAD VIMEO VIDEO";
+    const permit=parseTool(await openai.callTool(tool,{
+      action:"permit",title,filename,mime_type:mime,file_size:bytes.length,confirmation
+    }));
+    if(permit?.action==="existing"&&permit?.uploaded===true&&permit?.video_id){
+      state.textContent="Already in "+(target==="meta"?"Meta ":"Vimeo ")+permit.video_id; state.className="state ok";
+      completed.push({source_name:name,destination:target,video_id:String(permit.video_id),processing_complete:Boolean(permit.processing_complete||permit.transcode_status==="complete"),file_size:bytes.length,existing:true,link:permit.link||null,embed_url:permit.embed_url||null});
+      return;
+    }
+    if(!permit?.upload_url||!permit?.upload_token) throw new Error(permit?.message||"Upload permit failed for "+name);
+    state.textContent="Uploading to "+(target==="meta"?"Meta":"Vimeo");
+    const response=await fetch(permit.upload_url,{
+      method:"POST",
+      headers:{
+        "Authorization":"Bearer "+permit.upload_token,
+        "Content-Type":mime
+      },
+      body:bytes
+    });
+    let result={};
+    try{result=await response.json()}catch{}
+    if(!response.ok||result?.uploaded!==true||!result?.video_id){
+      throw new Error(result?.error||("Direct upload failed (HTTP "+response.status+") for "+name));
+    }
+    state.textContent=(target==="meta"?"Meta ":"Vimeo ")+result.video_id; state.className="state ok";
+    completed.push({source_name:name,destination:target,video_id:String(result.video_id),processing_complete:Boolean(result.transcode_status==="complete"),file_size:bytes.length,existing:false,link:result.link||null,embed_url:result.embed_url||null});
+    if(openai?.setWidgetState){
+      openai.setWidgetState({modelContent:"Blindmotion Media Intake uploaded "+completed.length+" video(s): "+JSON.stringify(completed),privateContent:{completed}});
+    }
+  }
+
+  videoInput.addEventListener("change",async()=>{
+    const files=Array.from(videoInput.files||[]);
+    if(!files.length) return;
+    items.innerHTML="";
+    const completed=[];
+    const failures=[];
     try{
-      stateEl.textContent="Hashing";
-      const joined=new Uint8Array(totalBytes); let off=0;
-      for(const chunk of chunks){ joined.set(chunk,off); off+=chunk.length; }
-      const hash=bytesToHex(await crypto.subtle.digest("SHA-256", joined));
-      const mime=name.toLowerCase().endsWith(".mov")?"video/quicktime":"video/mp4";
-      const file=new File([joined], name, {type:mime});
-      stateEl.textContent="Authorising";
-      if(!openai?.uploadFile || !openai?.getFileDownloadUrl || !openai?.callTool){
-        throw new Error("This ChatGPT client does not expose the required file/tool bridge.");
+      if(files.length>20) throw new Error("Choose no more than 20 videos.");
+      setStatus("Found "+files.length+" video(s). Uploading sequentially…");
+      for(const file of files){
+        const state=addItem(file.name);
+        try{
+          if(!/[.](mp4|mov)$/i.test(file.name)) throw new Error("Unsupported video file type.");
+          if(file.size>80000000) throw new Error(file.name+" exceeds 80 MB.");
+          state.textContent="Reading";
+          const bytes=new Uint8Array(await file.arrayBuffer());
+          await uploadVideo(file.name,bytes,state,completed);
+        }catch(err){
+          const message=err?.message||String(err);
+          state.textContent="Error: "+message; state.className="state err";
+          failures.push({source_name:file.name,file_size:file.size,error:message});
+          if(openai?.setWidgetState){
+            openai.setWidgetState({
+              modelContent:"Blindmotion Media Intake progress. Uploaded: "+JSON.stringify(completed)+" Failures: "+JSON.stringify(failures),
+              privateContent:{completed,failures}
+            });
+          }
+        }
       }
-      const uploaded=await openai.uploadFile(file);
-      const fileId=uploaded?.fileId || uploaded?.file_id;
-      if(!fileId) throw new Error("ChatGPT did not return a file ID.");
-      const dl=await openai.getFileDownloadUrl({fileId});
-      const downloadUrl=dl?.downloadUrl || dl?.download_url;
-      if(!downloadUrl) throw new Error("ChatGPT did not return a temporary download URL.");
-      stateEl.textContent="Uploading to Meta";
-      const toolResult=await openai.callTool("upload_meta_ad_video_from_host_file_guarded",{
-        title:titleFor(name),
-        filename:safeMetaFilename(name),
-        mime_type:mime,
-        file_size:joined.byteLength,
-        expected_sha256:hash,
-        source_file:{
-          download_url:downloadUrl,
-          file_id:fileId,
-          mime_type:mime,
-          file_name:name
-        },
-        confirmation:"CONFIRM UPLOAD META VIDEO BATCH"
-      });
-      const parsed=parseToolJson(toolResult);
-      if(parsed?.uploaded !== true || !parsed?.video_id){
-        throw new Error(parsed?.message || parsed?.error || "Meta upload did not return a video ID.");
-      }
-      stateEl.textContent="Meta video "+parsed.video_id;
-      stateEl.className="state ok";
-      completed.push({
-        source_name:name,
-        chatgpt_file_id:fileId,
-        meta_video_id:String(parsed.video_id),
-        sha256:hash,
-        file_size:joined.byteLength,
-        processing_complete:Boolean(parsed.processing_complete)
-      });
+      const summary="Complete: "+completed.length+" uploaded, "+failures.length+" failed.";
+      setStatus(summary);
       if(openai?.setWidgetState){
         openai.setWidgetState({
-          modelContent:"Blindmotion Media Intake uploaded "+completed.length+" Meta video(s): "+JSON.stringify(completed),
-          privateContent:{completed}
+          modelContent:"Blindmotion Media Intake complete. Uploaded: "+JSON.stringify(completed)+" Failures: "+JSON.stringify(failures),
+          privateContent:{completed,failures}
+        });
+      }
+      if(openai?.sendFollowUpMessage){
+        await openai.sendFollowUpMessage({
+          prompt:"Blindmotion Media Intake finished. Uploaded: "+JSON.stringify(completed)+" Failures: "+JSON.stringify(failures)+". Diagnose any failures and continue the relevant website-video or advertising workflow with successful videos.",
+          scrollToBottom:true
         });
       }
     }catch(error){
-      stateEl.textContent="Error";
-      stateEl.className="state err";
-      throw new Error(name+": "+(error?.message || String(error)));
+      setStatus("Error: "+(error?.message||String(error)));
+    }finally{
+      videoInput.value="";
     }
-  }
-
-  async function ingestStream(stream, label){
-    if(!window.fflate?.Unzip) throw new Error("ZIP library failed to load.");
-    items.innerHTML="";
-    setStatus("Reading "+label+"…");
-    const completed=[];
-    let uploadQueue=Promise.resolve();
-    let mediaCount=0;
-    const unzip=new fflate.Unzip((entry)=>{
-      const name=entry.name || "unnamed";
-      const isMedia=/[.](mp4|mov)$/i.test(name) && !/[/]$/.test(name);
-      let chunks=[]; let total=0; let stateEl=null;
-      if(isMedia){ mediaCount++; stateEl=itemRow(name); }
-      entry.ondata=(err,chunk,final)=>{
-        if(err){
-          if(stateEl){ stateEl.textContent="ZIP error"; stateEl.className="state err"; }
-          return;
-        }
-        if(isMedia && chunk){ chunks.push(chunk); total+=chunk.length; }
-        if(final && isMedia){
-          const localChunks=chunks; const localTotal=total; chunks=[];
-          uploadQueue=uploadQueue.then(()=>uploadVideo(name,localChunks,localTotal,stateEl,completed));
-        }
-      };
-      entry.start();
-    });
-    if(fflate.UnzipInflate) unzip.register(fflate.UnzipInflate);
-    const reader=stream.getReader();
-    while(true){
-      const {value,done}=await reader.read();
-      if(done){ unzip.push(new Uint8Array(0),true); break; }
-      unzip.push(value,false);
-    }
-    if(!mediaCount) throw new Error("No MP4 or MOV files were found in the ZIP.");
-    setStatus("Found "+mediaCount+" video(s). Uploading sequentially…");
-    await uploadQueue;
-    setStatus("Complete: "+completed.length+" video(s) uploaded to Meta. Return to chat and ChatGPT can continue the paused campaign build.");
-    if(openai?.setWidgetState){
-      openai.setWidgetState({
-        modelContent:"Blindmotion Media Intake complete. Uploaded Meta videos: "+JSON.stringify(completed),
-        privateContent:{completed}
-      });
-    }
-  }
-
-  localZip.addEventListener("change", async()=>{
-    const file=localZip.files?.[0]; if(!file) return;
-    try{ await ingestStream(file.stream(),file.name); }
-    catch(e){ setStatus("Error: "+(e?.message||String(e))); }
-    finally{ localZip.value=""; }
   });
 
-  libraryBtn.addEventListener("click", async()=>{
+  zipInput.addEventListener("change",async()=>{
+    const file=zipInput.files?.[0]; if(!file) return;
+    items.innerHTML="";
+    const completed=[];
+    const failures=[];
     try{
-      if(!openai?.selectFiles || !openai?.getFileDownloadUrl) throw new Error("ChatGPT file picker is unavailable in this client.");
-      const chosen=await openai.selectFiles();
-      const zip=(chosen||[]).find(f=>/[.]zip$/i.test(f.fileName||f.file_name||""));
-      if(!zip) throw new Error("Select a ZIP file.");
-      const fileId=zip.fileId||zip.file_id;
-      const dl=await openai.getFileDownloadUrl({fileId});
-      const url=dl?.downloadUrl||dl?.download_url;
-      if(!url) throw new Error("Could not obtain a download URL for the ZIP.");
-      const response=await fetch(url);
-      if(!response.ok||!response.body) throw new Error("Could not read the selected ZIP.");
-      await ingestStream(response.body,zip.fileName||zip.file_name||"selected ZIP");
-    }catch(e){ setStatus("Error: "+(e?.message||String(e))); }
+      setStatus("Reading ZIP locally…");
+      const buffer=await file.arrayBuffer();
+      const zip=parseZip(buffer);
+      if(!zip.entries.length) throw new Error("No MP4/MOV files found in ZIP.");
+      if(zip.entries.length>20) throw new Error("ZIP contains more than 20 videos.");
+      setStatus("Found "+zip.entries.length+" video(s). Extracting and uploading sequentially…");
+      for(let i=0;i<zip.entries.length;i++){
+        const e=zip.entries[i], state=addItem(e.name);
+        try{
+          state.textContent="Extracting";
+          const bytes=await extractEntry(zip,e);
+          await uploadVideo(e.name,bytes,state,completed);
+        }catch(err){
+          const message=err?.message||String(err);
+          state.textContent="Error: "+message; state.className="state err";
+          failures.push({source_name:e.name,compressed_size:e.compSize,uncompressed_size:e.size,error:message});
+          if(openai?.setWidgetState){
+            openai.setWidgetState({
+              modelContent:"Blindmotion Media Intake progress. Uploaded: "+JSON.stringify(completed)+" Failures: "+JSON.stringify(failures),
+              privateContent:{completed,failures}
+            });
+          }
+        }
+      }
+      const summary="Complete: "+completed.length+" uploaded, "+failures.length+" failed.";
+      setStatus(summary);
+      if(openai?.setWidgetState){
+        openai.setWidgetState({
+          modelContent:"Blindmotion Media Intake complete. Uploaded: "+JSON.stringify(completed)+" Failures: "+JSON.stringify(failures),
+          privateContent:{completed,failures}
+        });
+      }
+      if(openai?.sendFollowUpMessage){
+        await openai.sendFollowUpMessage({
+          prompt:"Blindmotion Media Intake finished. Uploaded: "+JSON.stringify(completed)+" Failures: "+JSON.stringify(failures)+". Diagnose any failures and continue the relevant website-video or advertising workflow with successful videos.",
+          scrollToBottom:true
+        });
+      }
+    }catch(error){
+      setStatus("Error: "+(error?.message||String(error)));
+    }finally{
+      zipInput.value="";
+    }
   });
 })();
 </script>
@@ -202,43 +255,50 @@ small{opacity:.72;display:block;margin-top:10px}
 </html>`;
 
 export function registerMediaIntakeApp(server: McpServer) {
-  server.registerResource(
-    "blindmotion-media-intake",
-    MEDIA_INTAKE_URI,
-    {},
-    async () => ({
-      contents: [{
-        uri: MEDIA_INTAKE_URI,
-        mimeType: "text/html;profile=mcp-app",
-        text: MEDIA_INTAKE_HTML,
-        _meta: {
-          ui: {
-            prefersBorder: true,
-            csp: {
-              connectDomains: ["https://oaiusercontent.com", "https://*.oaiusercontent.com"],
-              resourceDomains: ["https://cdn.jsdelivr.net"]
-            }
-          }
-        }
-      }]
-    })
-  );
+	server.registerResource("blindmotion-media-intake", MEDIA_INTAKE_URI, {}, async () => ({
+		contents: [
+			{
+				uri: MEDIA_INTAKE_URI,
+				mimeType: "text/html;profile=mcp-app",
+				text: MEDIA_INTAKE_HTML,
+				_meta: {
+					ui: {
+						prefersBorder: true,
+						csp: {
+							connectDomains: [
+								"https://remote-mcp-server-authless2.phil-cd4.workers.dev",
+							],
+							resourceDomains: [],
+						},
+					},
+					"openai/widgetDescription":
+						"Blindmotion Media Intake locally extracts ZIP creative and streams each video through a guarded Vimeo or Meta upload session.",
+				},
+			},
+		],
+	}));
 
-  server.registerTool(
-    "open_blindmotion_media_intake",
-    {
-      title: "Open Blindmotion Media Intake",
-      description: "Open the Blindmotion Media Intake app to process a ZIP of approved MP4/MOV creative, authorise each extracted video with ChatGPT, and upload the videos to the configured Meta ad account. This tool does not activate ads or campaigns.",
-      inputSchema: z.object({}),
-      _meta: {
-        ui: { resourceUri: MEDIA_INTAKE_URI },
-        "openai/toolInvocation/invoking": "Opening Media Intake…",
-        "openai/toolInvocation/invoked": "Media Intake ready."
-      }
-    },
-    async () => ({
-      structuredContent: { ready: true, purpose: "blindmotion_media_intake" },
-      content: [{ type: "text" as const, text: "Blindmotion Media Intake is ready. Choose a ZIP in the app." }]
-    })
-  );
+	server.registerTool(
+		"open_blindmotion_media_intake",
+		{
+			title: "Open Blindmotion Media Intake",
+			description:
+				"Open Blindmotion Media Intake to choose one local ZIP or multiple MP4/MOV files and upload them directly to Vimeo for website embedding or Meta for advertising. This tool does not create or activate ads or campaigns.",
+			inputSchema: z.object({}),
+			_meta: {
+				ui: { resourceUri: MEDIA_INTAKE_URI },
+				"openai/toolInvocation/invoking": "Opening Media Intake…",
+				"openai/toolInvocation/invoked": "Media Intake ready.",
+			},
+		},
+		async () => ({
+			structuredContent: { ready: true, purpose: "blindmotion_media_intake_v8" },
+			content: [
+				{
+					type: "text" as const,
+					text: "Blindmotion Media Intake is ready. Choose Vimeo or Meta, then select a ZIP or video files.",
+				},
+			],
+		}),
+	);
 }

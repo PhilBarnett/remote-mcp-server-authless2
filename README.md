@@ -2,6 +2,19 @@
 
 This business MCP server requires OAuth authentication on Cloudflare Workers. It implements the MCP 2026-07-28 specification while remaining compatible with legacy clients for ordinary tool calls.
 
+## Meta comments credential
+
+Set the optional `META_COMMENTS_ACCESS_TOKEN` Cloudflare Worker secret to a dedicated
+Meta system-user token for social reads. The worker derives Facebook Page tokens
+from this credential. Page ownership checks and ad-source queries still use
+`META_ACCESS_TOKEN`, as do the existing ads and leads tools. With no dedicated
+secret, the comment reader uses the original credential. An invalid dedicated
+credential fails the social read without a retry against the original token.
+
+Keep the dedicated system user scoped to owned social assets and the integration
+app. Verify both Facebook Pages with a known post that has comments. Verify
+Instagram separately against a known media item with comments.
+
 ## Get started:
 
 [![Deploy to Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cloudflare/ai/tree/main/demos/remote-mcp-authless)
@@ -17,6 +30,26 @@ npm create cloudflare@latest -- my-mcp-server --template=cloudflare/ai/demos/rem
 ## Customizing your MCP Server
 
 To add your own [tools](https://developers.cloudflare.com/agents/model-context-protocol/protocol/tools/) to the MCP server, register each tool on the `McpServer` created in the `createServer()` function in `src/index.ts` using `server.registerTool(...)`.
+
+## Guarded Vimeo website-video intake
+
+The existing Blindmotion Media Intake app now supports either Vimeo website video
+or Meta advertising creative. Vimeo is the default destination. It sends the chosen
+MP4/MOV directly through a single-use Worker permit, creates an embed-only,
+non-downloadable Vimeo video, verifies the TUS byte offset and reads the new video
+back before returning its ID and embed URL. The Vimeo token never reaches the
+browser. Exact existing titles are reused; ambiguous duplicates are refused.
+
+`manage_vimeo_video` provides connection status, exact video inspection and guarded
+upload permits without adding separate one-off tools. The retired duplicate
+`open_blindmotion_media_intake_v7` registration keeps the source tool ceiling at
+102; `open_blindmotion_media_intake` is the stable app entry point.
+
+Configure the encrypted Cloudflare secret `VIMEO_ACCESS_TOKEN` with an authenticated
+Vimeo token carrying `private`, `upload` and `edit` scopes. An optional
+`VIMEO_FOLDER_URI` Worker variable places new videos in one fixed Vimeo folder. See
+[Vimeo website-video intake](docs/vimeo-video-intake.md) for setup, safeguards and
+verification.
 
 ## Privacy-safe WooCommerce cohort reporting
 
@@ -585,7 +618,7 @@ when the cap is already at its target is a verified no-op.
 
 ### Reset amount spent
 
-For an exhausted finite cap, call `preview_reset` with the exact account name.
+For a finite cap with positive counted spend, call `preview_reset` with the exact account name.
 The preview shows the unchanged cap, existing counted spend, proposed zero counter
 and restored allowance. Approve this exact reset and its potential to resume active
 campaign spending, then call `apply_reset` with the account name, preview token and
@@ -596,7 +629,7 @@ preview. Apply sends only `spend_cap_action=reset`. It verifies counted spend is
 zero and the cap remains unchanged. Historical reporting and charges are not
 erased. If spend has already accrued or the response is uncertain, report
 UNVERIFIED/UNKNOWN and reread; never retry automatically. A successful reset
-makes the account ineligible for another reset until its finite cap is exhausted.
+makes the account ineligible for another reset while counted spend is zero.
 Live reset permission and behavior remain unverified until an authorized reset.
 
 ### Early-warning delivery
@@ -618,3 +651,167 @@ amount.
 API references: [Meta AdAccount reference](https://developers.facebook.com/docs/marketing-api/reference/ad-account/),
 [Meta's account update example](https://www.postman.com/meta/facebook-marketing-api/request/wkoohbd/updating-adaccount-basic-details-l4),
 [Meta account spending-limit help](https://www.facebook.com/business/help/203321833042958).
+
+## Read-only Google Ads budget constraint diagnostics
+
+`get_google_ads_campaign_performance` retains existing reporting. Optionally pass
+`budget_diagnostics: { campaign_id, expected_campaign_name }` with the existing
+`start_date` and `end_date` (inclusive, maximum 93 days). No new exposed tool is
+added and the existing shared-budget mutation refusal remains unchanged.
+
+The diagnostic resolves the configured Google customer, AUD currency and account
+timezone, validates the exact campaign name/ID/resource, and reads its budget's
+identity, amount, period, sharing flag and reference count. It returns current
+budget members (including paused/removed members), each member's period spend,
+combined spend by day (including zero-delivery days), and indicative utilisation
+of the current daily budget. It does not infer historical budget amounts or
+membership changes. Reports cover the supplied dates in Google's account timezone.
+
+Current campaign primary status/reasons, bidding strategy and target ROAS are
+shown separately from historical Search impression share and losses due to budget
+or rank. Google may omit these metrics or not support them for a campaign: null
+means unavailable, never zero. An explicitly reported BUDGET_CONSTRAINED reason is
+positive current evidence. Its absence alone is not proof of no constraint.
+Historical positive budget-loss share is evidence for that reporting period only.
+Google may return bounded/estimated shares; these remain unaltered fractions.
+
+Current-budget utilisation is contextual, not proof of a budget constraint. Google
+can overdeliver on individual days; underspending can also reflect bid/target,
+demand, eligibility or other restrictions. A budget change affects all sharing
+campaigns. This feature executes only fixed SELECT queries through the existing
+configured-account reader, and cannot mutate or validate a proposed budget change.
+If impression-share reads fail, budget/spend results survive with an explicit
+warning. Invalid identity, dates, financial rows or potentially truncated group
+results fail closed rather than presenting complete-looking totals.
+
+Tests: `node --experimental-strip-types --test scripts/test-google-budget-diagnostics.mjs`.
+They cover shared spend, micros, zero days, missing vs zero impression shares,
+partial-query failure, absence of current budget evidence, non-daily budgets,
+injection/date validation, customer/campaign identity and truncation safeguards.
+Both PR and deployment workflows run the tests. Live Google field availability
+and real account results must be verified after deployment.
+
+References: [Google v25 campaign fields](https://developers.google.com/google-ads/api/fields/v25/campaign)
+and [campaign budget fields](https://developers.google.com/google-ads/api/fields/v25/campaign_budget).
+
+## Exact Google daily budget controls (including shared budgets)
+
+The existing `preview_google_ads_campaign_changes` and
+`apply_google_ads_campaign_changes_guarded` tools accept
+`SET_DAILY_BUDGET_AUD`. It supports both increases and decreases for individual
+and shared DAILY budgets, without percentage rounding or multiple compounded
+increases. No new exposed tools are added.
+
+Read `get_google_ads_campaign_performance` with `budget_diagnostics` first to
+obtain the budget identity, current amount and every member campaign. Then preview:
+
+```json
+{
+  "changes": [{
+    "action": "SET_DAILY_BUDGET_AUD",
+    "budget_id": "<budget ID from diagnostic>",
+    "expected_budget_name": "<exact budget name>",
+    "expected_current_daily_budget_aud": 22,
+    "new_daily_budget_aud": 32,
+    "expected_member_campaigns": [
+      { "campaign_id": "<member ID>", "expected_campaign_name": "<exact member name>" }
+    ]
+  }]
+}
+```
+
+The member list must contain **every** attached campaign, including paused and
+removed members returned by the diagnostic. The preview shows their statuses and
+the exact old/new amount. Shared-budget approval applies to the whole group.
+The configured customer must match and use AUD; the budget must be ENABLED and
+DAILY. Positive amounts must use whole cents, up to A$500/day. There is no
+percentage cap on this exact-amount path; the legacy percentage action retains
+its 25% ceiling and refusal of shared budgets.
+
+Apply the same request with the returned `expected_plan_sha256` and
+`confirmation: "CONFIRM APPLY GOOGLE ADS CAMPAIGN CHANGES"` only after the exact
+change is approved. The hash covers budget identity, current amount, currency,
+timezone, sharing and complete member IDs/names/statuses. Row ordering is
+normalised. Drift invalidates the preview. Each budget appears once per plan;
+overlapping campaign controls are refused. Google validation runs before writing,
+then exact-budget state is rechecked immediately before the atomic Google mutation.
+Only `campaignBudget.amount_micros` is changed. Post-write verification checks
+both amount and membership. Recovery attempts the exact original amount only if
+the approved post-write state still matches, avoiding overwriting a concurrent
+edit. A transport error can leave write outcome uncertain: re-read before retrying.
+
+Cross-platform reallocations are **not atomic**: Google and Meta have separate
+APIs. Verify both previews before changing either side, report partial completion
+explicitly and re-read both amounts after completion. This feature does not
+automatically reduce Meta budgets, change ROAS targets or apply a reallocation.
+
+Tests exercise the real registered preview/apply callbacks, shared $22→$32,
+decreases and individual budgets, no-op, cents, ownership/currency, complete
+membership, stale hashes, duplicate plans, API validation failure, verification
+and guarded rollback. Both PR and deployment workflows run:
+`node --experimental-strip-types --test scripts/test-google-budget-controls.mjs`.
+Live Google validation and verification remain required after deployment.
+
+## Read-only Facebook and Instagram comment setup
+
+`get_meta_lead_campaign_assets` now accepts an optional `comment_request` for
+Page inventory/permission diagnostics, Facebook posts/comments/replies, linked
+professional Instagram media/comments/replies and candidate ad-comment sources.
+Original calls are unchanged; the 101-tool source ceiling is preserved. This
+stage is read-and-draft only: no publishing, moderation, new permissions or
+monitoring schedule. See [the usage, coverage limits and live acceptance checklist](docs/meta-comments-readonly.md).
+Run `npm run test:meta-comments` for fixture and Cloudflare-runtime checks.
+
+## Meta daily budget updates
+
+`update_meta_daily_budget` allows an explicitly confirmed campaign or ad-set daily
+budget increase of up to 50% per change, with an A$500/day maximum. Account
+ownership checks and the existing confirmation phrase remain required. Decreases
+remain supported. From A$24/day, the largest permitted single increase is A$36/day;
+a direct change to A$45/day remains outside this limit. Google budget limits are
+unchanged. The existing Meta test suite also runs daily-budget boundary tests.
+
+## iDempiere direct database audit
+
+The authenticated `read_idempiere_database` tool provides bounded, read-only production/scanning queries. It remains disabled until a dedicated database role, verified TLS connection and explicit tenant/organisation scope are configured. See [setup and verification](docs/idempiere-database-reader.md). It cannot execute arbitrary SQL or update ERP records.
+
+## Coordinator business reads
+
+The named `CoordinatorBusinessReads` entrypoint lets the staging coordinator fetch
+source evidence through a private Cloudflare service binding. Its `products(input)`
+and `orders(input)` methods reuse the MCP product/order readers and the existing
+site credentials. Each call accepts at most 100 records and validates its query.
+Orders use Sydney calendar boundaries and include the source payment timestamp,
+refund amounts and product quantities. Customer identifiers, addresses, attribution,
+line names and free-form metadata are excluded from this RPC projection.
+
+The public MCP `get_products` and `get_orders` calls retain their schemas and array
+responses. The private entrypoint supplies a versioned response with `state`,
+`checkedAt`, the effective query, records and pagination. Missing pagination headers
+produce null totals and null `hasMore`. The coordinator must reconcile all pages
+and prove completeness before claiming a full inventory or order-window result.
+Source errors return an owned blocked result with a recognised HTTP status where
+available. Provider response bodies are excluded. Redirects are refused.
+
+Proposed binding on `blindmotion-coordinator-staging` after deployment of this
+entrypoint to `remote-mcp-server-authless2` follows Cloudflare's named-entrypoint
+service binding format.
+
+```json
+{"services":[{"binding":"BLINDMOTION_READS","service":"remote-mcp-server-authless2","entrypoint":"CoordinatorBusinessReads"}]}
+```
+
+The receiving worker supplies the registered query. A stateless model receives
+only the compact evidence needed for its assignment. The durable coordinator owns
+retries, approvals, independent verification and ClickUp evidence. Source retrieval
+must be positively verified before business completion. Each real assignment needs
+its original task, acceptance checks, authority, owner and persisted run identity.
+
+Run `npm run test:mcp-auth` and `npm run type-check`. The authentication command
+also runs the native service-binding fixture, which checks both site
+credentials, pagination, Sydney dates, customer-data projection, malformed source
+responses, denied operations, redirects and owned source failures. Its upstream
+transports are simulated. Hosted binding access and the two Stage 6 business
+assignments require commissioning evidence.
+
+RPC reference https://developers.cloudflare.com/workers/runtime-apis/rpc/

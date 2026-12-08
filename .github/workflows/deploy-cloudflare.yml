@@ -39,14 +39,41 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Test staging Fabric Sample media diagnostics
+        run: npm run test:staging-media
+
       - name: Test product image and choice-label guards
         run: node --experimental-strip-types scripts/test-product-option-edits.mjs
 
       - name: Test Meta account spending-limit guards
         run: node --test scripts/test-meta-spend-limit.mjs
 
+      - name: Test fixed live sample-routing update and PHP release
+        run: node scripts/test-sample-routing-update.mjs
+
+      - name: Test Google budget diagnostics
+        run: node --experimental-strip-types --test scripts/test-google-budget-diagnostics.mjs
+
+      - name: Test exact Google budget controls
+        run: node --experimental-strip-types --test scripts/test-google-budget-controls.mjs
+
+      - name: Test Meta comment reads and guarded pricing replies
+        run: npm run test:meta-comments
+
+      - name: Test read-only iDempiere database guards
+        run: npm run test:idempiere-db
+
+      - name: Test guarded Vimeo upload
+        run: npm run test:vimeo
+
+      - name: Test authenticated curtain GitHub read
+        run: node --experimental-strip-types --test scripts/test-curtain-github-read.mjs
+
+      - name: Test scoped ClickUp API and private coordinator RPC
+        run: node --test coordinator/test/clickup-access.test.mjs && node --experimental-strip-types --test scripts/test-clickup-coordinator-tool.mjs && node scripts/test-clickup-coordinator-runtime.mjs
+
       - name: Enforce MCP tool ceiling
-        run: npm run audit:mcp-tools -- --max 100
+        run: npm run audit:mcp-tools -- --max 104
 
       - name: Deploy Worker
         uses: cloudflare/wrangler-action@v3
@@ -54,4 +81,5 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: deploy
+
 

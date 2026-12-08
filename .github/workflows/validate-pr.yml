@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "src/**"
+      - "coordinator/**"
       - "scripts/**"
       - "package.json"
       - "package-lock.json"
@@ -50,6 +51,12 @@ jobs:
       - name: Test staging work guards
         run: node scripts/test-staging-work.mjs
 
+      - name: Test fixed live sample-routing update and PHP release
+        run: node scripts/test-sample-routing-update.mjs
+
+      - name: Test staging Fabric Sample media diagnostics
+        run: npm run test:staging-media
+
       - name: Test product image and choice-label guards
         run: node --experimental-strip-types scripts/test-product-option-edits.mjs
 
@@ -59,8 +66,32 @@ jobs:
       - name: Test MCP OAuth and site isolation
         run: npm run test:mcp-auth
 
+      - name: Test scoped ClickUp API and private coordinator RPC
+        run: node --test coordinator/test/clickup-access.test.mjs && node --experimental-strip-types --test scripts/test-clickup-coordinator-tool.mjs && node scripts/test-clickup-coordinator-runtime.mjs
+
       - name: Test Meta account spending-limit guards
         run: node --test scripts/test-meta-spend-limit.mjs
 
+      - name: Test legacy Meta website destination guard
+        run: node scripts/test-meta-legacy-roller-destination.mjs
+
+      - name: Test Meta sales ad identity, deduplication and cutoff
+        run: node --test scripts/test-meta-sales-ad-identity-cutoff.mjs
+
+      - name: Test Google budget diagnostics
+        run: node --experimental-strip-types --test scripts/test-google-budget-diagnostics.mjs
+
+      - name: Test exact Google budget controls
+        run: node --experimental-strip-types --test scripts/test-google-budget-controls.mjs
+
+      - name: Test Meta comment reads and guarded pricing replies
+        run: npm run test:meta-comments
+
+      - name: Test read-only iDempiere database guards
+        run: npm run test:idempiere-db
+
+      - name: Test guarded Vimeo upload
+        run: npm run test:vimeo
+
       - name: Enforce MCP tool ceiling
-        run: npm run audit:mcp-tools -- --max 100
+        run: npm run audit:mcp-tools -- --max 104

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { build } from "esbuild";
 import * as runtime from "miniflare";
+import { builtinModules } from "node:module";
 
 const origin = "https://remote-mcp-server-authless2.phil-cd4.workers.dev";
 const resource = origin + "/mcp";
@@ -12,12 +13,19 @@ const bundle = await build({
 	bundle: true, write: false, format: "esm",
 	platform: "browser", conditions: ["workerd", "worker", "browser"],
 	external: ["cloudflare:*", "node:*"],
+	// Match Wrangler's nodejs_compat handling for the PostgreSQL driver.
+	banner: { js: 'import { createRequire as createNodeRequire } from "node:module"; const require = createNodeRequire("/worker.js");' },
+	plugins: [{ name: "node-builtins", setup(builder) {
+		builder.onResolve({ filter: /^[a-z_][a-z0-9_]*(?:\/.*)?$/ }, args =>
+			builtinModules.includes(args.path) ? { path: "node:" + args.path, external: true } : undefined);
+	} }],
 });
 const upstreamCalls = [];
 const runtimeOptions = {
 	modules: true, script: bundle.outputFiles[0].text,
 	compatibilityDate: "2026-07-02", compatibilityFlags: ["nodejs_compat"],
 	kvNamespaces: ["OAUTH_KV"], bindings: {
+		META_ACCESS_TOKEN: "mock-meta-token", META_AD_ACCOUNT_ID: "99", META_API_VERSION: "v25.0",
 		MCP_OWNER_SECRET: secret, WC_SITE: "https://online.blindmotion.com.au",
 		WC_CONSUMER_KEY: "test-bm-key", WC_CONSUMER_SECRET: "test-bm-secret",
 		WP_USERNAME: "test-bm-user", WP_APPLICATION_PASSWORD: "test-bm-password",
@@ -27,6 +35,12 @@ const runtimeOptions = {
 	outboundService: async request => {
 		const url = new URL(request.url);
 		upstreamCalls.push({ origin: url.origin, path: url.pathname });
+		if (url.origin === "https://graph.facebook.com") {
+			assert.equal(request.method, "GET");
+			assert.equal(request.headers.get("Authorization"), "Bearer mock-meta-token");
+			assert.ok(["/v25.0/act_99/promote_pages", "/v25.0/act_99/advideos", "/v25.0/act_99/adcreatives"].includes(url.pathname));
+			return Response.json({ data: url.pathname.endsWith("/promote_pages") ? [{id:"10",name:"Mock Meta Page"}] : [] });
+		}
 		const equinox = url.origin === "https://equinoxwholesaleblinds.com.au";
 		assert.ok(equinox || url.origin === "https://online.blindmotion.com.au");
 		const expected = equinox ? "test-eq-user:test-eq-password" : "test-bm-key:test-bm-secret";
@@ -36,11 +50,29 @@ const runtimeOptions = {
 		let body;
 		if (url.pathname === "/wp-json/") body = { url: url.origin, namespaces: ["wp/v2", "wc/v3"], routes: { "/wc/v3/products": { endpoints: [{ methods: ["GET", "POST"] }] } } };
 		else if (url.pathname === "/wp-json/wp/v2/users/me") body = { id: 17, capabilities: { manage_woocommerce: true } };
+		else if (url.pathname === "/wp-json/wc/v3/orders") {
+			assert.equal(url.searchParams.get("after"), "2026-11-30T13:00:00.000Z");
+			assert.equal(url.searchParams.get("before"), "2026-12-01T12:59:59.000Z");
+			assert.equal(url.searchParams.get("status"), "processing");
+			assert.equal(url.searchParams.has("page"), false);
+			body = [{ id: 123, customer_id: 7, status: "processing", total: "199.00",
+				date_created_gmt: "2026-12-01T00:15:00", billing: { email: "private@example.test" },
+				line_items: [{ product_id: 1298, name: "Curtain", quantity: 1, total: "199.00" }] }];
+		}
 		else { assert.equal(url.pathname, "/wp-json/wc/v3/products"); body = [{ id: equinox ? 22 : 11, name: equinox ? "Equinox test product" : "Blindmotion test product" }]; }
 		return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
 	},
 };
-const mf = new runtime.Miniflare(runtime.convertV4MiniflareOptions ? runtime.convertV4MiniflareOptions(runtimeOptions) : runtimeOptions);
+const combinedOptions = { workers: [{ name: "mcp", ...runtimeOptions,
+ serviceBindings: { CLICKUP_COORDINATOR: { name: "clickup-fixture", entrypoint: "ClickUpFixture" } },
+}, { name: "clickup-fixture", modules: true, compatibilityDate: "2026-07-02",
+ script: `import {WorkerEntrypoint} from "cloudflare:workers";
+ export class ClickUpFixture extends WorkerEntrypoint { async execute(input) {
+  if(input.action !== "snapshot" || input.scope !== "heartbeat") throw new Error("Unexpected fixture request");
+  return {source:"clickup_standard_api",complete:true,scope:input.scope,api_requests:2,read_only:true,write_performed:false};
+ } } export default {fetch(){return new Response(null,{status:404});}};`,
+}] };
+const mf = new runtime.Miniflare(runtime.convertV4MiniflareOptions ? runtime.convertV4MiniflareOptions(combinedOptions) : combinedOptions);
 const call = (path, options) => mf.dispatchFetch(origin + path, options);
 const formPost = (path, form, headers = {}) => call(path, {
 	method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", ...headers },
@@ -109,14 +141,48 @@ try {
 	assert.ok(toolsText.includes("set_staging_product_publication_guarded"));
 	const decode = text => JSON.parse(text.startsWith("event:") ? text.split("\n").find(line => line.startsWith("data: ")).slice(6) : text);
 	const listedTools = decode(toolsText).result.tools;
-	// The inherited 106 predates upload consolidation (-2) and Media Intake (+1).
-	assert.equal(listedTools.length, 105);
-	const listedNames = new Set(listedTools.map(tool => tool.name));
-	assert.equal(listedNames.size, 105);
-	for (const name of ["upload_meta_ad_video_from_host_file_guarded", "open_blindmotion_media_intake"]) assert.ok(listedNames.has(name), name);
-	for (const name of ["start_meta_ad_video_resumable_upload_guarded", "transfer_meta_ad_video_resumable_chunk_guarded", "finish_meta_ad_video_resumable_upload_guarded"]) assert.equal(listedNames.has(name), false, name);
+	assert.equal(listedTools.length, 110);
+	assert.equal(new Set(listedTools.map(tool => tool.name )).size, 110);
+	assert.equal(listedTools.find(tool => tool.name === "read_idempiere_database").annotations.readOnlyHint, true);
+	const clickup = listedTools.find(tool => tool.name === "manage_clickup_coordinator");
+ assert.ok(clickup.inputSchema.properties.action.enum.includes("preview_report"));
+ assert.equal(clickup.annotations.readOnlyHint, false);
+ const clickupRead = decode(await (await rpc(token.access_token, "tools/call", {name:"manage_clickup_coordinator",arguments:{action:"snapshot",scope:"heartbeat"}})).text()).result;
+ assert.equal(JSON.parse(clickupRead.content[0].text).complete, true);
+ const clickupInvalid = decode(await (await rpc(token.access_token, "tools/call", {name:"manage_clickup_coordinator",arguments:{action:"snapshot",scope:"heartbeat",task_id:"14ym01uvycx"}})).text()).result;
+ assert.equal(clickupInvalid.isError, true);
+ const dbDisabled = decode(await (await rpc(token.access_token, "tools/call", { name: "read_idempiere_database", arguments: { action: "status" } })).text()).result;
+	assert.equal(dbDisabled.isError, true);
+	assert.match(dbDisabled.content[0].text, /database reader is disabled/);
 	assert.ok(listedTools.find(tool => tool.name === "manage_equinox").inputSchema.properties.action.enum.includes("pricing_details"));
 	assert.ok(listedTools.find(tool => tool.name === "manage_live_site_banner_guarded"));
+	assert.ok(listedTools.find(tool => tool.name === "inspect_live_wordpress_timezone"));
+	assert.ok(listedTools.find(tool => tool.name === "manage_vimeo_video"));
+	assert.ok(!listedTools.find(tool => tool.name === "open_blindmotion_media_intake_v7"));
+	const vimeoConnection = decode(await (await rpc(token.access_token, "tools/call", { name: "manage_vimeo_video", arguments: { action: "connection" } })).text()).result;
+	assert.deepEqual(JSON.parse(vimeoConnection.content[0].text), { configured: false, upload_ready: false, required_secret: "VIMEO_ACCESS_TOKEN" });
+	const socialReader = listedTools.find(tool => tool.name === "get_meta_lead_campaign_assets");
+	assert.equal(socialReader.annotations.readOnlyHint, true);
+	const pricingReply = listedTools.find(tool => tool.name === "publish_facebook_pricing_reply");
+	assert.equal(pricingReply.annotations.readOnlyHint, false);
+	const pricingStatus = decode(await (await rpc(token.access_token, "tools/call", {
+		name: "publish_facebook_pricing_reply", arguments: { action: "status" },
+	})).text()).result;
+	assert.equal(JSON.parse(pricingStatus.content[0].text).posted, false);
+	assert.ok(socialReader.inputSchema.properties.comment_request.properties.action.enum.includes("instagram_comments"));
+	assert.ok(!(socialReader.inputSchema.required ?? []).includes("comment_request"));
+	const commentInventory = await rpc(token.access_token, "tools/call", {name:"get_meta_lead_campaign_assets",arguments:{comment_request:{action:"inventory"}}});
+	const commentResult = JSON.parse(decode(await commentInventory.text()).result.content[0].text);
+	assert.equal(commentResult.read_only, true);
+	assert.equal(commentResult.data[0].name, "Mock Meta Page");
+	assert.ok(!JSON.stringify(commentResult).includes("mock-meta-token"));
+	const legacyAssets = await rpc(token.access_token, "tools/call", {name:"get_meta_lead_campaign_assets",arguments:{}});
+	const legacyResult = JSON.parse(decode(await legacyAssets.text()).result.content[0].text);
+	assert.equal(legacyResult.account_id, "act_99");
+	assert.equal(legacyResult.pages[0].name, "Mock Meta Page");
+	assert.deepEqual(legacyResult.instant_forms, []);
+	assert.deepEqual(legacyResult.videos, []);
+	assert.deepEqual(legacyResult.creatives, []);
 	const management = listedTools.find(tool => tool.name === "manage_equinox");
 	assert.ok(management.inputSchema.required.includes("site"));
 	for (const [site, expected] of [["equinox", "Equinox test product"], ["blindmotion", "Blindmotion test product"]]) {
@@ -125,6 +191,16 @@ try {
 		assert.ok(text.includes(expected), text);
 	}
 	const redirectTest = await rpc(token.access_token, "tools/call", { name: "get_products", arguments: { site: "equinox", limit: 1, search: "test-redirect" } });
+	const orderRead = decode(await (await rpc(token.access_token, "tools/call", {
+		name: "get_orders", arguments: { start_date: "2026-12-01", end_date: "2026-12-01", status: "processing", limit: 1 },
+	})).text()).result;
+	const orders = JSON.parse(orderRead.content[0].text);
+	assert.ok(Array.isArray(orders));
+	assert.equal(orders[0].id, 123);
+	assert.equal(orders[0].customer_id, 7);
+	assert.equal(orders[0].date_created_utc, "2026-12-01T00:15:00Z");
+	assert.equal(orders[0].line_items[0].name, "Curtain");
+	assert.ok(!JSON.stringify(orders).includes("private@example.test"));
 	assert.ok((await redirectTest.text()).includes("Redirects are refused"));
 	const discovered = await rpc(token.access_token, "tools/call", { name: "manage_equinox", arguments: { site: "equinox", action: "discover" } });
 	assert.ok((await discovered.text()).includes("authenticated_user_id"));

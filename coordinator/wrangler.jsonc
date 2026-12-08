@@ -1,0 +1,59 @@
+{
+  "name": "blindmotion-coordinator-staging",
+  "main": "cloudflare.mjs",
+  "compatibility_date": "2026-07-02",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true
+  },
+  "ai": {
+    "binding": "AI"
+  },
+  "services": [
+    {
+      "binding": "BLINDMOTION_STAGING_TEXT",
+      "service": "remote-mcp-server-authless2",
+      "entrypoint": "CoordinatorStagingText"
+    },
+    {
+      "binding": "BLINDMOTION_READS",
+      "service": "remote-mcp-server-authless2",
+      "entrypoint": "CoordinatorBusinessReads"
+    }
+  ],
+  "triggers": {
+    "crons": [
+      "*/15 * * * *"
+    ]
+  },
+  "workflows": [
+    {
+      "binding": "RECEIPT_VERIFICATION",
+      "name": "blindmotion-receipt-verification-staging",
+      "class_name": "ReceiptVerification"
+    },
+    {
+      "binding": "PR_INSPECTION",
+      "name": "blindmotion-pr-inspection-staging",
+      "class_name": "PullRequestInspection"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "VERDICTS",
+        "class_name": "VerdictLedger"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "VerdictLedger"
+      ]
+    }
+  ],
+  "keep_vars": true
+}
