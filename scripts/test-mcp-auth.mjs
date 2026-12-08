@@ -109,8 +109,12 @@ try {
 	assert.ok(toolsText.includes("set_staging_product_publication_guarded"));
 	const decode = text => JSON.parse(text.startsWith("event:") ? text.split("\n").find(line => line.startsWith("data: ")).slice(6) : text);
 	const listedTools = decode(toolsText).result.tools;
-	assert.equal(listedTools.length, 106);
-	assert.equal(new Set(listedTools.map(tool => tool.name )).size, 106);
+	// The inherited 106 predates upload consolidation (-2) and Media Intake (+1).
+	assert.equal(listedTools.length, 105);
+	const listedNames = new Set(listedTools.map(tool => tool.name));
+	assert.equal(listedNames.size, 105);
+	for (const name of ["upload_meta_ad_video_from_host_file_guarded", "open_blindmotion_media_intake"]) assert.ok(listedNames.has(name), name);
+	for (const name of ["start_meta_ad_video_resumable_upload_guarded", "transfer_meta_ad_video_resumable_chunk_guarded", "finish_meta_ad_video_resumable_upload_guarded"]) assert.equal(listedNames.has(name), false, name);
 	assert.ok(listedTools.find(tool => tool.name === "manage_equinox").inputSchema.properties.action.enum.includes("pricing_details"));
 	assert.ok(listedTools.find(tool => tool.name === "manage_live_site_banner_guarded"));
 	const management = listedTools.find(tool => tool.name === "manage_equinox");
