@@ -4049,22 +4049,38 @@ function safeOrderAttribution(order: any) {
 	// Ordered sample selections outrank landing-page inference; retain acquisition unchanged.
 	const sampleTypes = new Set<string>();
 	let hasSampleSelections = false;
+	let unknownSampleSelection = false;
+	const aliases: Record<string, string> = {
+		"blindmotion totalblock cassette blind": "TotalBlock", "totalblock cassette blind": "TotalBlock", "totalblock": "TotalBlock",
+		"everyday roller blinds": "Roller", "premium roller blinds": "Roller",
+		"zip guided (track)": "ZipGrip", "zipgrip": "ZipGrip", "zip guided": "ZipGrip",
+		"straight drop": "Outdoor", "wire guide": "Outdoor", "cable guide": "Outdoor",
+	};
 	for (const item of Array.isArray(order?.line_items) ? order.line_items : []) {
 		if (Number(item?.product_id) !== 128) continue;
-		for (const option of safeOrderLineProductOptions(item)) {
-			const label = option.label.toLowerCase().trim();
+		let inspected = 0;
+		for (const meta of Array.isArray(item?.meta_data) ? item.meta_data : []) {
+			if (++inspected > 100) { unknownSampleSelection = true; break; }
+			const key = plainOrderLineMetaText(meta?.key);
+			if (!key || key.startsWith("_")) continue;
+			const label = plainOrderLineMetaText(meta?.display_key ?? key).toLowerCase();
 			if (!["type of indoor blinds", "type of roller blinds", "type of outdoor blinds"].includes(label)) continue;
 			hasSampleSelections = true;
-			const value = option.value.toLowerCase().trim();
-			if (/total[ _-]?block/.test(value)) sampleTypes.add("TotalBlock");
-			else if (["everyday roller blinds", "premium roller blinds"].includes(value)) sampleTypes.add("Roller");
-			else if (["zip guided (track)", "zipgrip", "zip guided"].includes(value)) sampleTypes.add("ZipGrip");
-			else if (["straight drop", "wire guide", "cable guide"].includes(value)) sampleTypes.add("Outdoor");
-			else sampleTypes.add("Unknown");
+			const raw = Array.isArray(meta?.value) ? meta.value : (meta?.display_value ?? meta?.value);
+			const values = Array.isArray(raw) ? raw : [raw];
+			if (!values.length || values.length > 100) unknownSampleSelection = true;
+			for (const value of values.slice(0, 100)) {
+				if (typeof value !== "string" || value.length > 500) { unknownSampleSelection = true; continue; }
+				for (const token of plainOrderLineMetaText(value).toLowerCase().split(",").map((part) => part.trim())) {
+					if (Object.prototype.hasOwnProperty.call(aliases, token)) sampleTypes.add(aliases[token]);
+					else unknownSampleSelection = true;
+				}
+			}
 		}
 	}
 	const selectedSampleTypes = [...sampleTypes].sort();
-	if (hasSampleSelections) sampleIntent = selectedSampleTypes.length > 1 ? "Mixed" : (selectedSampleTypes[0] ?? "Unknown");
+	if (hasSampleSelections || unknownSampleSelection) sampleIntent = unknownSampleSelection || !selectedSampleTypes.length
+		? "Unknown" : selectedSampleTypes.length > 1 ? "Mixed" : selectedSampleTypes[0];
 
 	return {
 		source_type: getMeta("_wc_order_attribution_source_type"),
@@ -4086,7 +4102,8 @@ function safeOrderAttribution(order: any) {
 		landing_product: landingProduct,
 		sample_intent: sampleIntent,
 		sample_types: selectedSampleTypes,
-		sample_intent_basis: hasSampleSelections ? "ordered_sample_selections" : "landing_page_inference",
+		sample_selection_unknown: unknownSampleSelection,
+		sample_intent_basis: hasSampleSelections || unknownSampleSelection ? "ordered_sample_selections" : "landing_page_inference",
 
 		session_entry: sessionEntry,
 		session_start_time: getMeta("_wc_order_attribution_session_start_time"),
