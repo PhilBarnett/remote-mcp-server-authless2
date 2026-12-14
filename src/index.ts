@@ -3874,7 +3874,7 @@ async function getProductPmaxAssetState(args: {
 		);
 	}
 	const listing = await googleAdsSearch(`
-		SELECT asset_group_listing_group_filter.resource_name,
+		SELECT campaign.id, asset_group.id, asset_group_listing_group_filter.resource_name,
 			asset_group_listing_group_filter.parent_listing_group_filter,
 			asset_group_listing_group_filter.type,
 			asset_group_listing_group_filter.case_value.product_item_id.value
@@ -3899,7 +3899,7 @@ async function getProductPmaxAssetState(args: {
 		);
 	}
 	const assetGroupAssets = await googleAdsSearch(`
-		SELECT asset_group_asset.resource_name, asset_group_asset.asset_group,
+		SELECT asset_group.id, asset_group_asset.resource_name, asset_group_asset.asset_group,
 			asset_group_asset.asset, asset_group_asset.field_type,
 			asset_group_asset.status, asset_group_asset.source,
 			asset_group_asset.primary_status, asset_group_asset.primary_status_reasons,
@@ -3917,7 +3917,7 @@ async function getProductPmaxAssetState(args: {
 		ORDER BY asset_group_asset.field_type, asset.id
 	`);
 	const campaignAssets = await googleAdsSearch(`
-		SELECT campaign_asset.resource_name, campaign_asset.field_type,
+		SELECT campaign.id, campaign_asset.resource_name, campaign_asset.field_type,
 			campaign_asset.status, asset.id, asset.resource_name, asset.name, asset.type,
 			asset.text_asset.text, asset.image_asset.full_size.url,
 			asset.image_asset.full_size.width_pixels,
@@ -4266,7 +4266,7 @@ function safeOrderAttribution(order: any) {
 	let gadCampaignId: string | null = null;
 	let landingPath: string | null = null;
 	let landingProduct: string | null = null;
-	let sampleIntent: "ZipGrip" | "Outdoor" | "Roller" | "Unknown" = "Unknown";
+	let sampleIntent = "Unknown";
 
 	if (typeof sessionEntry === "string" && sessionEntry.trim()) {
 		try {
@@ -4280,7 +4280,10 @@ function safeOrderAttribution(order: any) {
 			const searchable = `${url.pathname} ${url.search}`.toLowerCase();
 
 			// Most-specific classification first.
-			if (
+			if (/total[ _-]?block/.test(url.pathname.toLowerCase()) || url.searchParams.get("sample_product")?.toLowerCase() === "totalblock") {
+				sampleIntent = "TotalBlock";
+				landingProduct = "Blindmotion TotalBlock Cassette Blind";
+			} else if (
 				searchable.includes("zipgrip") ||
 				searchable.includes("zip-grip") ||
 				searchable.includes("zip-sided") ||
@@ -4312,6 +4315,42 @@ function safeOrderAttribution(order: any) {
 		}
 	}
 
+	// Ordered sample selections outrank landing-page inference; retain acquisition unchanged.
+	const sampleTypes = new Set<string>();
+	let hasSampleSelections = false;
+	let unknownSampleSelection = false;
+	const aliases: Record<string, string> = {
+		"blindmotion totalblock cassette blind": "TotalBlock", "totalblock cassette blind": "TotalBlock", "totalblock": "TotalBlock",
+		"everyday roller blinds": "Roller", "premium roller blinds": "Roller",
+		"zip guided (track)": "ZipGrip", "zipgrip": "ZipGrip", "zip guided": "ZipGrip",
+		"straight drop": "Outdoor", "wire guide": "Outdoor", "cable guide": "Outdoor",
+	};
+	for (const item of Array.isArray(order?.line_items) ? order.line_items : []) {
+		if (Number(item?.product_id) !== 128) continue;
+		let inspected = 0;
+		for (const meta of Array.isArray(item?.meta_data) ? item.meta_data : []) {
+			if (++inspected > 100) { unknownSampleSelection = true; break; }
+			const key = plainOrderLineMetaText(meta?.key);
+			if (!key || key.startsWith("_")) continue;
+			const label = plainOrderLineMetaText(meta?.display_key ?? key).toLowerCase();
+			if (!["type of indoor blinds", "type of roller blinds", "type of outdoor blinds"].includes(label)) continue;
+			hasSampleSelections = true;
+			const raw = Array.isArray(meta?.value) ? meta.value : (meta?.display_value ?? meta?.value);
+			const values = Array.isArray(raw) ? raw : [raw];
+			if (!values.length || values.length > 100) unknownSampleSelection = true;
+			for (const value of values.slice(0, 100)) {
+				if (typeof value !== "string" || value.length > 500) { unknownSampleSelection = true; continue; }
+				for (const token of plainOrderLineMetaText(value).toLowerCase().split(",").map((part) => part.trim())) {
+					if (Object.prototype.hasOwnProperty.call(aliases, token)) sampleTypes.add(aliases[token]);
+					else unknownSampleSelection = true;
+				}
+			}
+		}
+	}
+	const selectedSampleTypes = [...sampleTypes].sort();
+	if (hasSampleSelections || unknownSampleSelection) sampleIntent = unknownSampleSelection || !selectedSampleTypes.length
+		? "Unknown" : selectedSampleTypes.length > 1 ? "Mixed" : selectedSampleTypes[0];
+
 	return {
 		source_type: getMeta("_wc_order_attribution_source_type"),
 		referrer: getMeta("_wc_order_attribution_referrer"),
@@ -4331,6 +4370,9 @@ function safeOrderAttribution(order: any) {
 		landing_path: landingPath,
 		landing_product: landingProduct,
 		sample_intent: sampleIntent,
+		sample_types: selectedSampleTypes,
+		sample_selection_unknown: unknownSampleSelection,
+		sample_intent_basis: hasSampleSelections || unknownSampleSelection ? "ordered_sample_selections" : "landing_page_inference",
 
 		session_entry: sessionEntry,
 		session_start_time: getMeta("_wc_order_attribution_session_start_time"),

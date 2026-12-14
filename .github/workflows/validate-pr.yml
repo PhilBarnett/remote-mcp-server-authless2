@@ -36,6 +36,9 @@ jobs:
           npm install
           npm install --no-save "@oxlint/binding-linux-x64-gnu@$(node -p "require('./node_modules/oxlint/package.json').version")"
 
+      - name: Test ordered sample attribution
+        run: npm run test:totalblock-attribution
+
       - name: Type-check
         run: npm run type-check
 
