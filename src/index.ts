@@ -1525,7 +1525,7 @@ function stagingProductImageAccess() {
 // Staging-only curtain base-price regression. Production and feed sync are excluded.
 const stagingCurtainOfferSchema = z.object({
 	action: z.literal("curtain_offer_price_qa"),
-	mode: z.enum(["inspect", "preview", "apply"]),
+	mode: z.enum(["inspect", "quote", "preview", "apply"]),
 	expected_state_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 	new_regular_price_aud: z.string().regex(/^(?:0|[1-9][0-9]{0,3})(?:\.[0-9]{1,2})?$/).optional(),
 	expected_plan_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
@@ -1595,6 +1595,33 @@ async function runStagingCurtainOffer(input: z.infer<typeof stagingCurtainOfferS
 	const before = await read();
 	const baseline = { environment: "staging", host: "staging-online.blindmotion.com.au", ...before };
 	if (input.mode === "inspect") return toolResult({ ...baseline, write_performed: false });
+	if (input.mode === "quote") {
+		const fixtures = [
+			{ name: "entry_sheer", type: "sheer", width: "1000", drop: "990", sheer: "Outlook", blockout: "" },
+			{ name: "standard_sheer", type: "sheer", width: "2400", drop: "2185", sheer: "Outlook", blockout: "" },
+			{ name: "standard_double", type: "double", width: "2300", drop: "2690", sheer: "Horizon", blockout: "Apollo" },
+		];
+		const quotes = [];
+		for (const fixture of fixtures) {
+			const url = new URL(stagingCurtainOfferOrigin + "/wp-json/blindmotion-preview/v1/curtain-price");
+			const { name, ...config } = fixture;
+			for (const [k,v] of Object.entries({ ...config, heading: "swave", operation: "manual", mount: "ceiling", delivery: "sydney", quantity: "1" })) url.searchParams.set(k,v);
+			const response = await fetch(url.toString(), {
+				method: "GET", redirect: "manual", signal: AbortSignal.timeout(15000),
+				headers: { Authorization: access.auth, Accept: "application/json", "Cache-Control": "no-cache, no-store" },
+			});
+			if (!response.ok) throw new Error("Staging quote " + name + " failed: HTTP " + response.status);
+			const result = await response.json<any>();
+			if (result.currency !== "AUD" || result.quantity !== 1 ||
+				![result.listIncGst,result.discountedIncGst,result.productTotalIncGst].every(n => typeof n === "number" && Number.isFinite(n) && n > 0) ||
+				result.listIncGst < result.discountedIncGst || result.productTotalIncGst !== result.discountedIncGst)
+				throw new Error("Unexpected staging quote response for " + name);
+			quotes.push({ fixture: name, list_inc_gst: result.listIncGst, configured_inc_gst: result.discountedIncGst,
+				delivery_inc_gst: typeof result.deliveryIncGst === "number" ? result.deliveryIncGst : null,
+				quantity: 1, currency: "AUD" });
+		}
+		return toolResult({ ...baseline, write_performed: false, quotes, note: "Actual staging quote API read only; no checkout, order or coupon created." });
+	}
 	if (!input.expected_state_sha256 || input.expected_state_sha256 !== before.state_sha256 ||
 		input.new_regular_price_aud === undefined)
 		throw new Error("Read and hash-lock the exact current staging price first.");
@@ -1632,6 +1659,98 @@ async function runStagingCurtainOffer(input: z.infer<typeof stagingCurtainOfferS
 		}
 		throw new Error("Staging QA write failed and original price verified. No live changes.");
 	}
+}
+
+// Narrow cleanup of the six audited non-retail, zero-price GLA records.
+// Not a general product editor; product 1298 and all priced items cannot be targeted.
+const nonRetailFeedTargets = [
+	{ id: 128, name: "Fabric Sample", slug: "fabric-sample", category: 41 },
+	{ id: 1601, name: "Blinds", slug: "blinds", category: 90 },
+	{ id: 1609, name: "Curtains", slug: "curtains", category: 90 },
+	{ id: 1615, name: "Outdoor Blinds", slug: "outdoor-blinds", category: 90 },
+	{ id: 1824, name: "Configuration", slug: "configuration", category: 120 },
+	{ id: 8743, name: "Free Samples", slug: "free-indoor-outdoor-blind-samples", category: 90 },
+] as const;
+const knownNonRetailFeedConfirmation = "CONFIRM EXCLUDE SIX NON RETAIL GOOGLE FEED RECORDS";
+async function runKnownNonRetailFeedCleanup(
+	action: "preview_feed_exclusions" | "apply_feed_exclusions",
+	expected_plan_sha256?: string,
+	confirmation?: string,
+) {
+	const origin = "https://online.blindmotion.com.au";
+	const digest = (value: unknown) => sha256Hex(new TextEncoder().encode(JSON.stringify(value)));
+	const read = async () => {
+		const snapshots = [];
+		for (const target of nonRetailFeedTargets) {
+			const result = await fetch(origin + "/wp-json/wc/v3/products/" + target.id + "?context=edit", {
+				method: "GET", redirect: "manual", signal: AbortSignal.timeout(15000),
+				headers: { Authorization: getAuthHeader(), Accept: "application/json", "Cache-Control": "no-cache, no-store" },
+			});
+			if (!result.ok) throw new Error("Feed cleanup source read failed for " + target.id + ": HTTP " + result.status);
+			const product = await result.json<any>();
+			if (product?.id !== target.id || product.name !== target.name || product.slug !== target.slug ||
+				product.type !== "simple" || product.status !== "publish" ||
+				!["visible","catalog","search","hidden"].includes(product.catalog_visibility) ||
+				typeof product.price !== "string" || !/^0+(?:\.0+)?$/.test(product.price) ||
+				typeof product.regular_price !== "string" || !/^0+(?:\.0+)?$/.test(product.regular_price) ||
+				product.sale_price !== "" || !Array.isArray(product.categories) ||
+				product.categories.length !== 1 || product.categories[0]?.id !== target.category ||
+				!Array.isArray(product.meta_data)) throw new Error("Audited non-retail identity/zero-price guard failed for " + target.id);
+			const meta = (key: string) => product.meta_data.filter((m: any) => m?.key === key);
+			const vis = meta("_wc_gla_visibility");
+			if (vis.length !== 1 || !["sync-and-show","dont-sync-and-show"].includes(vis[0]?.value))
+				throw new Error("Unknown Google feed visibility for " + target.id);
+			const visibility = vis[0].value as string;
+			if (visibility === "sync-and-show" && (meta("_wc_gla_sync_status")[0]?.value !== "has-errors" ||
+				!JSON.stringify(meta("_wc_gla_errors")).includes("[price.value] Product must have a valid price and currency.")))
+				throw new Error("Audited invalid price error no longer verified for " + target.id);
+			const invariant = {
+				id: target.id, name: product.name, slug: product.slug, type: product.type,
+				status: product.status, catalogue_visibility: product.catalog_visibility,
+				price: product.price, regular_price: product.regular_price, sale_price: product.sale_price,
+				categories: product.categories.map((c: any) => c.id),
+				images: (product.images ?? []).map((image: any) => image.id),
+				content_sha256: await digest([product.description, product.short_description]),
+				wapf_sha256: await digest(meta("_wapf_fieldgroup")),
+				stock_status: product.stock_status, tax_status: product.tax_status,
+			};
+			snapshots.push({ id: target.id, name: target.name, visibility, invariant_sha256: await digest(invariant) });
+		}
+		return snapshots;
+	};
+	const before = await read();
+	const ids = before.filter(row => row.visibility === "sync-and-show").map(row => row.id);
+	const plan = { host: "online.blindmotion.com.au", operation: "exclude_non_retail_google_feed_records", target_ids: ids, before };
+	const plan_sha256 = await digest(plan);
+	if (action === "preview_feed_exclusions") return toolResult({ write_performed: false, plan, plan_sha256, confirmation_required: knownNonRetailFeedConfirmation });
+	if (expected_plan_sha256 !== plan_sha256 || confirmation !== knownNonRetailFeedConfirmation)
+		throw new Error("Exact preview hash and feed-cleanup confirmation required.");
+	if (ids.length === 0) return toolResult({ write_performed: false, all_excluded: true, records: before });
+	if (await digest(await read()) !== await digest(before)) throw new Error("Feed source state changed before exclusion.");
+	// Native Google for WooCommerce API triggers its own sync and issue cleanup.
+	// A partial or timed-out operation is reconciled by readback, never blindly retried.
+	let response_status: number | null = null;
+	let native_success: number[] = [];
+	try {
+		const response = await fetch(origin + "/wp-json/wc/gla/mc/product-visibility", {
+			method: "POST", redirect: "manual", signal: AbortSignal.timeout(20000),
+			headers: { Authorization: getWpWriteAuthHeader(), Accept: "application/json", "Content-Type": "application/json" },
+			body: JSON.stringify({ ids, visible: false }),
+		});
+		response_status = response.status;
+		const result = await response.json<any>();
+		native_success = Array.isArray(result?.success) ? result.success.filter((id: unknown) => Number.isInteger(id) && ids.includes(id as any)) : [];
+	} catch { /* Read back actual source state, including possible partial completion. */ }
+	const after = await read();
+	const invariant_mismatches = after.filter((row, index) => row.invariant_sha256 !== before[index].invariant_sha256).map(row => row.id);
+	const excluded = after.filter(row => row.visibility === "dont-sync-and-show").map(row => row.id);
+	return toolResult({
+		host: "online.blindmotion.com.au", native_response_status: response_status, native_success,
+		newly_excluded: excluded.filter(id => ids.includes(id)), excluded, remaining: after.filter(row => row.visibility !== "dont-sync-and-show").map(row => row.id),
+		all_excluded: excluded.length === nonRetailFeedTargets.length && invariant_mismatches.length === 0,
+		invariant_mismatches, website_catalogue_state_unchanged: invariant_mismatches.length === 0,
+		note: "Verified stored visibility only. Merchant inventory may take time to reconcile. No price, web catalogue, campaign, coupon or actual curtain product change was requested.",
+	});
 }
 
 function stagingPluginDeploymentAccess() {
@@ -5587,17 +5706,21 @@ function createServer() {
 	server.registerTool(
 		"manage_live_site_banner_guarded",
 		{
-			description: `Inspect, preview or apply one exact live Blindmotion Offer Banner 1 change. The tool is fixed to ACF field offer_banner_1 (field_675939fdb3e5c) on the Global Prices & Banners options page. Preview requires the exact current stored HTML, hash-locks the field and rendered homepage state, and performs no write. Apply revalidates the field, writes only that ACF option, verifies exact ACF read-back plus public homepage rendering, and restores the prior value if verification fails. It cannot change coupons, prices, products, other ACF fields or arbitrary Elementor content. Apply requires exact confirmation: ${SITE_BANNER_CHANGE_CONFIRMATION}`,
+			description: `Inspect, preview or apply one exact live Blindmotion Offer Banner 1 change. The tool is fixed to ACF field offer_banner_1 (field_675939fdb3e5c) on the Global Prices & Banners options page. Preview requires the exact current stored HTML, hash-locks the field and rendered homepage state, and performs no write. Apply revalidates the field, writes only that ACF option, verifies exact ACF read-back plus public homepage rendering, and restores the prior value if verification fails. Banner actions cannot change coupons, prices, products, other ACF fields or arbitrary Elementor content. Separate preview_feed_exclusions/apply_feed_exclusions actions use the native Google for WooCommerce API only for six fixed, verified zero-price non-retail records; never modify the actual curtain product, website catalogue visibility, prices, or campaigns. Apply requires exact confirmation: ${SITE_BANNER_CHANGE_CONFIRMATION}`,
 			inputSchema: z
 				.object({
-					action: z.enum(["inspect", "preview", "apply"]),
+					action: z.enum(["inspect", "preview", "apply", "preview_feed_exclusions", "apply_feed_exclusions"]),
 					expected_current_value: z.string().max(1200).optional(),
 					new_value: z.string().min(8).max(1200).optional(),
 					expected_plan_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 					confirmation: z.string().optional(),
 				})
 				.superRefine((value, ctx) => {
-					if (value.action === "inspect") return;
+					if (value.action === "inspect" || value.action === "preview_feed_exclusions") return;
+					if (value.action === "apply_feed_exclusions") {
+						if (!value.expected_plan_sha256 || value.confirmation !== knownNonRetailFeedConfirmation) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Exact feed exclusion preview hash and confirmation are required." });
+						return;
+					}
 					if (value.expected_current_value === undefined || value.new_value === undefined) {
 						ctx.addIssue({ code: z.ZodIssueCode.custom, message: "preview/apply require expected_current_value and new_value." });
 					}
@@ -5611,8 +5734,9 @@ function createServer() {
 					}
 				}),
 		},
-		async ({ action, expected_current_value, new_value, expected_plan_sha256 }) => {
+		async ({ action, expected_current_value, new_value, expected_plan_sha256, confirmation }) => {
 			try {
+				if (action === "preview_feed_exclusions" || action === "apply_feed_exclusions") return await runKnownNonRetailFeedCleanup(action, expected_plan_sha256, confirmation);
 				if (
 					action === "apply" &&
 					new_value === "__SET_WORDPRESS_TIMEZONE_AUSTRALIA_SYDNEY__"
@@ -6689,7 +6813,7 @@ function createServer() {
 		"manage_staging_blindmotion_plugin_deployment",
 		{
 			description:
-				"Inspect, install or update one reviewed allowlisted Blindmotion WordPress plugin on the exact staging origin. Inspection is read-only. Deployment hash-locks ZIP bytes, verifies current version and fixed identity, activates and verifies with transactional rollback. Also reads bounded plugin source, dry-runs sample routing and inspects/previews/applies hash-locked product descriptions with verified rollback. Also supports roller_maintenance inspect/preview/apply for staging WAPF settings and exact existing snippet replacements, preserving IDs and publication. Also supports a hash-locked fixed hidden curtain product base-price QA with explicit feed isolation and rollback. Cannot target live or arbitrary plugins.",
+				"Inspect, install or update one reviewed allowlisted Blindmotion WordPress plugin on the exact staging origin. Inspection is read-only. Deployment hash-locks ZIP bytes, verifies current version and fixed identity, activates and verifies with transactional rollback. Also reads bounded plugin source, dry-runs sample routing and inspects/previews/applies hash-locked product descriptions with verified rollback. Also supports roller_maintenance inspect/preview/apply for staging WAPF settings and exact existing snippet replacements, preserving IDs and publication. Also supports a hash-locked fixed hidden curtain product base-price QA, read-only staged fixture quotes, explicit feed isolation and rollback. Cannot target live or arbitrary plugins.",
 			inputSchema: z.discriminatedUnion("action", [
                 ...stagingWorkSchemas,
                 stagingCurtainOfferSchema,
