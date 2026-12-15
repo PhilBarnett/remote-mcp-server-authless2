@@ -10072,6 +10072,75 @@ function createServer() {
 			})) : [],
 		final_urls: Array.isArray(entity?.finalUrls) ? entity.finalUrls.map(recoveryTrackingSummary) : [],
 	});
+	const recoveryWooSourceSchema = z.object({
+		action: z.literal("woocommerce_feed_source"),
+		product_ids: z.array(z.number().int().positive().max(2147483647)).min(1).max(10),
+	}).strict();
+	// Restricted source-side diagnostics: GET only, live store only, no browser
+	// cookies, no arbitrary metadata, no new credentials or tool registrations.
+	const recoveryFeedMetaKeys = [
+		"_wc_gla_errors", "_wc_gla_sync_status", "_wc_gla_visibility",
+		"_wc_gla_synced_at",
+	] as const;
+	const recoveryFeedMetaValue = (value: unknown, depth = 0): unknown => {
+		if (depth >= 5) return "[nested value omitted]";
+		if (value === null || typeof value === "boolean" || typeof value === "number") return value;
+		if (typeof value === "string") return value
+			.replace(/<[^>]*>/g, "")
+			.replace(/https?:\/\/[^\s]+/gi, "[url omitted]")
+			.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[email omitted]")
+			.replace(/[A-Za-z0-9_+/=-]{48,}/g, "[long token omitted]")
+			.slice(0, 500);
+		if (Array.isArray(value)) return value.slice(0, 20).map(item => recoveryFeedMetaValue(item, depth + 1));
+		if (typeof value === "object") {
+			// Extension errors can be keyed by field or country. Keep only the
+			// expected diagnostic fields / short safe identifiers.
+			return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+				.filter(([key]) => /^(?:[a-z]{2}|[a-z][a-z0-9_]{0,39})$/i.test(key) &&
+					!/(password|secret|credential|token|authorization|cookie|api_key|email|address|phone)/i.test(key))
+				.slice(0, 20).map(([key, item]) => [key, recoveryFeedMetaValue(item, depth + 1)]));
+		}
+		return null;
+	};
+	const readRecoveryWooSource = async ({ product_ids }: z.infer<typeof recoveryWooSourceSchema>) => {
+		const data = [];
+		for (const id of new Set(product_ids)) {
+			try {
+				const url = new URL("https://online.blindmotion.com.au/wp-json/wc/v3/products/" + id);
+				url.searchParams.set("context", "edit");
+				const response = await fetch(url.toString(), {
+					method: "GET",
+					headers: { Authorization: getAuthHeader(), Accept: "application/json", "Cache-Control": "no-cache, no-store" },
+					redirect: "manual",
+					signal: AbortSignal.timeout(15000),
+				});
+				if (!response.ok) {
+					data.push({ product_id: id, error: "WooCommerce product read failed: HTTP " + response.status });
+					continue;
+				}
+				const product = await response.json<any>();
+				if (product?.id !== id || !Array.isArray(product.meta_data)) {
+					data.push({ product_id: id, error: "Product identity or metadata could not be verified." });
+					continue;
+				}
+				const feed_metadata = Object.fromEntries(recoveryFeedMetaKeys.map(key => {
+					const entries = product.meta_data.filter((m: any) => m?.key === key);
+					return [key, { present: entries.length > 0, values: entries.slice(0, 5).map((m: any) => recoveryFeedMetaValue(m.value)) }];
+				}));
+				data.push({
+					product_id: id, name: product.name, status: product.status, catalog_visibility: product.catalog_visibility,
+					stock_status: product.stock_status, price: product.price, regular_price: product.regular_price,
+					feed_metadata,
+				});
+			} catch {
+				data.push({ product_id: id, error: "WooCommerce product source read failed; no feed state inferred." });
+			}
+		}
+		return toolResult({
+			host: "online.blindmotion.com.au", write_performed: false, data,
+			note: "This is WooCommerce's stored Google for WooCommerce sync metadata. A missing field is not proof of eligibility; reconcile with live Merchant Center inventory.",
+		});
+	};
 	const recoveryTrackingSchema = z.object({
 				action: z.literal("tracking_settings"),
 				campaign_ids: z.array(z.string().regex(/^\d{1,20}$/)).min(1).max(10),
@@ -10112,10 +10181,10 @@ function createServer() {
 		"get_google_ads_product_performance",
 		{
 			description:
-				"Return read-only Shopping and Performance Max product performance by Merchant Center item for a date range, or use the optional diagnostic action for current feed eligibility, order click matching, or tracking settings. Diagnostics are read-only; the required start_date/end_date are used only for product performance.",
+				"Return read-only Shopping and Performance Max product performance by Merchant Center item for a date range, or use the optional diagnostic action for current feed eligibility, order click matching, tracking settings, or stored WooCommerce feed source diagnostics. Diagnostics are read-only; the required start_date/end_date are used only for product performance.",
 			inputSchema: z.object({
 				...googleAdsDateSchema,
-				diagnostic: z.discriminatedUnion("action", [recoveryFeedSchema, recoveryClickSchema, recoveryTrackingSchema]).optional(),
+				diagnostic: z.discriminatedUnion("action", [recoveryFeedSchema, recoveryClickSchema, recoveryTrackingSchema, recoveryWooSourceSchema]).optional(),
 				limit: z.number().int().min(1).max(1000).default(250),
 			}),
 		},
@@ -10123,6 +10192,7 @@ function createServer() {
 			if (diagnostic?.action === "feed_eligibility") return readRecoveryFeed(diagnostic);
 			if (diagnostic?.action === "order_clicks") return readRecoveryClicks(diagnostic);
 			if (diagnostic?.action === "tracking_settings") return readRecoveryTracking(diagnostic);
+			if (diagnostic?.action === "woocommerce_feed_source") return readRecoveryWooSource(diagnostic);
 			try {
 				const rows = await googleAdsSearch(`
 					SELECT campaign.id, campaign.name, segments.product_item_id,
