@@ -1522,6 +1522,118 @@ function stagingProductImageAccess() {
 	};
 }
 
+// Staging-only curtain base-price regression. Production and feed sync are excluded.
+const stagingCurtainOfferSchema = z.object({
+	action: z.literal("curtain_offer_price_qa"),
+	mode: z.enum(["inspect", "preview", "apply"]),
+	expected_state_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+	new_regular_price_aud: z.string().regex(/^(?:0|[1-9][0-9]{0,3})(?:\.[0-9]{1,2})?$/).optional(),
+	expected_plan_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+	confirmation: z.literal("CONFIRM STAGING CURTAIN OFFER PRICE QA").optional(),
+}).strict();
+const stagingCurtainOfferId = 1298;
+const stagingCurtainOfferKey = "bm_fe8494e3e9d1357451f799fde10de3fb1cf2eed854206e95";
+const stagingCurtainOfferOrigin = "https://staging-online.blindmotion.com.au";
+async function runStagingCurtainOffer(input: z.infer<typeof stagingCurtainOfferSchema>) {
+	const access = stagingProductImageAccess();
+	const deployment = stagingPluginDeploymentAccess();
+	if (access.baseUrl !== stagingCurtainOfferOrigin || deployment.baseUrl !== stagingCurtainOfferOrigin)
+		throw new Error("Expected exact staging origin.");
+	const path = stagingCurtainOfferOrigin + "/wp-json/wc/v3/products/" + stagingCurtainOfferId;
+	const hash = async (x: unknown) => sha256Hex(new TextEncoder().encode(JSON.stringify(x)));
+	const read = async () => {
+		const response = await fetch(path + "?context=edit&_blindmotion_read=" + crypto.randomUUID(), {
+			method: "GET", redirect: "manual", signal: AbortSignal.timeout(15000),
+			headers: { Authorization: access.auth, Accept: "application/json", "Cache-Control": "no-cache, no-store" },
+		});
+		if (!response.ok) throw new Error("Staging curtain read HTTP " + response.status);
+		const product = await response.json<any>();
+		const metadata = Array.isArray(product.meta_data) ? product.meta_data : [];
+		const identities = metadata.filter((m: any) => m.key === "_blindmotion_promotion_key");
+		const fields = metadata.filter((m: any) => m.key === "_wapf_fieldgroup");
+		if (product.id !== stagingCurtainOfferId || product.name !== "Custom Made Curtains" ||
+			product.slug !== "double-curtains" || product.type !== "simple" ||
+			!["publish", "draft"].includes(product.status) || product.catalog_visibility !== "hidden" ||
+			identities.length !== 1 || identities[0].value !== stagingCurtainOfferKey ||
+			fields.length !== 1 || typeof product.regular_price !== "string" || !/^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,2})?$/.test(product.regular_price) ||
+			product.sale_price !== "" || typeof product.price !== "string" || !/^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,2})?$/.test(product.price) || Number(product.price) !== Number(product.regular_price) ||
+			!Number.isFinite(Number(product.regular_price)))
+			throw new Error("Staging identity, hidden state, WAPF or price configuration could not be verified.");
+		const invariant = {
+			id: product.id, name: product.name, slug: product.slug, type: product.type,
+			status: product.status, catalog_visibility: product.catalog_visibility,
+			promotion_key: identities[0].value, wapf_sha256: await hash(fields[0].value),
+			images: (product.images ?? []).map((img: any) => img.id),
+			description_sha256: await hash([product.description, product.short_description]),
+			tax_status: product.tax_status, tax_class: product.tax_class,
+			sale_price: product.sale_price, stock_status: product.stock_status,
+		};
+		const state = { ...invariant, regular_price: Number(product.regular_price).toFixed(2), price: Number(product.price).toFixed(2) };
+		return { state, state_sha256: await hash(state), invariant_sha256: await hash(invariant) };
+	};
+	const verifyNoFeedSync = async () => {
+		const response = await fetch(stagingCurtainOfferOrigin + "/wp-json/wp/v2/plugins?context=edit", {
+			method: "GET", redirect: "manual", signal: AbortSignal.timeout(15000),
+			headers: { Authorization: deployment.auth, Accept: "application/json", "Cache-Control": "no-cache, no-store" },
+		});
+		if (!response.ok) throw new Error("Unable to verify staging feed isolation: HTTP " + response.status);
+		const plugins = await response.json<any>();
+		if (!Array.isArray(plugins) || !plugins.length || plugins.some(p => typeof p?.plugin !== "string" || typeof p?.status !== "string"))
+			throw new Error("Unable to verify staging plugin inventory.");
+		if (plugins.some(p => p.status !== "inactive" &&
+			/google.listings.and.ads|google.for.woocommerce|product.feed|merchant.center/i.test(p.plugin + " " + (p.name ?? ""))))
+			throw new Error("Staging has an active or unverified feed plugin. No price change allowed.");
+	};
+	const write = async (price: string) => {
+		const response = await fetch(path, {
+			method: "PUT", redirect: "manual", signal: AbortSignal.timeout(15000),
+			headers: { Authorization: access.auth, Accept: "application/json", "Content-Type": "application/json" },
+			body: JSON.stringify({ regular_price: price }),
+		});
+		if (!response.ok) throw new Error("Staging curtain price write HTTP " + response.status);
+	};
+	const before = await read();
+	const baseline = { environment: "staging", host: "staging-online.blindmotion.com.au", ...before };
+	if (input.mode === "inspect") return toolResult({ ...baseline, write_performed: false });
+	if (!input.expected_state_sha256 || input.expected_state_sha256 !== before.state_sha256 ||
+		input.new_regular_price_aud === undefined)
+		throw new Error("Read and hash-lock the exact current staging price first.");
+	const next = Number(input.new_regular_price_aud).toFixed(2);
+	if (Number(next) === Number(before.state.regular_price)) throw new Error("Identical price; no test change needed.");
+	await verifyNoFeedSync();
+	const plan = { state_sha256: before.state_sha256, next, product_id: stagingCurtainOfferId, environment: "staging" };
+	const plan_sha256 = await hash(plan);
+	if (input.mode === "preview") return toolResult({ ...baseline, plan, plan_sha256, feed_isolation_verified: true, write_performed: false });
+	if (input.expected_plan_sha256 !== plan_sha256 || input.confirmation !== "CONFIRM STAGING CURTAIN OFFER PRICE QA")
+		throw new Error("Exact staging preview hash and confirmation are required.");
+	// Re-read the price and all guarded invariants immediately before mutation.
+	if ((await read()).state_sha256 !== before.state_sha256) throw new Error("Staging product changed after preview.");
+	try {
+		await write(next);
+		const after = await read();
+		if (after.invariant_sha256 !== before.invariant_sha256 ||
+			Number(after.state.regular_price) !== Number(next) || Number(after.state.price) !== Number(next))
+			throw new Error("Staging price or invariant readback failed.");
+		return toolResult({
+			environment: "staging", host: "staging-online.blindmotion.com.au", write_performed: true,
+			before, after, production_write_performed: false, checkout_test_required: true, note: "Stored staging WooCommerce base price only; not a validated advertised or customer checkout price.",
+			restore: { expected_state_sha256: after.state_sha256, new_regular_price_aud: before.state.regular_price },
+		});
+	} catch {
+		// Never overwrite unrelated edits or an unrecognized price on rollback.
+		const current = await read();
+		if (current.invariant_sha256 !== before.invariant_sha256) throw new Error("Staging invariants changed; manual reconciliation required. No live changes.");
+		if (Number(current.state.regular_price) === Number(next)) {
+			await write(before.state.regular_price);
+			const restored = await read();
+			if (restored.state_sha256 !== before.state_sha256) throw new Error("Staging rollback unverified; reconcile before continuing.");
+		} else if (current.state_sha256 !== before.state_sha256) {
+			throw new Error("Unrecognized staging price state; manual reconciliation required.");
+		}
+		throw new Error("Staging QA write failed and original price verified. No live changes.");
+	}
+}
+
 function stagingPluginDeploymentAccess() {
 	const workerEnv = env as unknown as Record<string, string | undefined>;
 	if (
@@ -6577,9 +6689,10 @@ function createServer() {
 		"manage_staging_blindmotion_plugin_deployment",
 		{
 			description:
-				"Inspect, install or update one reviewed allowlisted Blindmotion WordPress plugin on the exact staging origin. Inspection is read-only. Deployment hash-locks ZIP bytes, verifies current version and fixed identity, activates and verifies with transactional rollback. Also reads bounded plugin source, dry-runs sample routing and inspects/previews/applies hash-locked product descriptions with verified rollback. Also supports roller_maintenance inspect/preview/apply for staging WAPF settings and exact existing snippet replacements, preserving IDs and publication. Cannot target live or arbitrary plugins.",
+				"Inspect, install or update one reviewed allowlisted Blindmotion WordPress plugin on the exact staging origin. Inspection is read-only. Deployment hash-locks ZIP bytes, verifies current version and fixed identity, activates and verifies with transactional rollback. Also reads bounded plugin source, dry-runs sample routing and inspects/previews/applies hash-locked product descriptions with verified rollback. Also supports roller_maintenance inspect/preview/apply for staging WAPF settings and exact existing snippet replacements, preserving IDs and publication. Also supports a hash-locked fixed hidden curtain product base-price QA with explicit feed isolation and rollback. Cannot target live or arbitrary plugins.",
 			inputSchema: z.discriminatedUnion("action", [
                 ...stagingWorkSchemas,
+                stagingCurtainOfferSchema,
                 z.object({ action: z.literal("roller_maintenance"), request: rollerMaintenance.schema }).strict(),
 				z.object({
 					action: z.literal("inspect"),
@@ -6601,6 +6714,7 @@ function createServer() {
 		async (input) => {
 			try {
                 if (input.action === "roller_maintenance") return rollerMaintenance.run(input.request);
+                if (input.action === "curtain_offer_price_qa") return runStagingCurtainOffer(input);
                 if (input.action !== "inspect" && input.action !== "deploy") {
                     return runStagingWork(stagingPluginDeploymentRequest, input, input.action === "apply_content");
                 }
