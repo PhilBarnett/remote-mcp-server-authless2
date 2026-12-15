@@ -9914,34 +9914,6 @@ function createServer() {
 		},
 	);
 
-	server.registerTool(
-		"get_google_ads_product_performance",
-		{
-			description:
-				"Return read-only Shopping and Performance Max product performance by Merchant Center item for a date range.",
-			inputSchema: z.object({
-				...googleAdsDateSchema,
-				limit: z.number().int().min(1).max(1000).default(250),
-			}),
-		},
-		async ({ start_date, end_date, limit }) => {
-			try {
-				const rows = await googleAdsSearch(`
-					SELECT campaign.id, campaign.name, segments.product_item_id,
-						segments.product_title, segments.product_brand,
-						segments.product_type_l1, ${googleAdsMetricFields}
-					FROM shopping_performance_view
-					WHERE segments.date BETWEEN '${start_date}' AND '${end_date}'
-					ORDER BY metrics.cost_micros DESC LIMIT ${limit}
-				`);
-				return toolResult({ start_date, end_date, data: normalizeGoogleAdsRows(rows) });
-			} catch (error) {
-				return toolError(error);
-			}
-		},
-	);
-
-
 
 	// Read-only recovery diagnostics. Keep the configured Ads account fixed and
 	// never return personal data or the raw click identifiers from WooCommerce.
@@ -9960,17 +9932,13 @@ function createServer() {
 	const recoveryItemIdPattern = /^[A-Za-z0-9_.:-]{1,150}$/;
 	const recoveryClickIdPattern = /^[A-Za-z0-9_-]{10,512}$/;
 
-	server.registerTool(
-		"get_google_ads_feed_diagnostics",
-		{
-			description: "Read current product eligibility, issue details, feed identity, title and price from the linked Blindmotion Merchant Center inventory as observed by Google Ads. Optional campaign scope checks campaign inclusion. Read-only; absence is not evidence of disapproval.",
-			inputSchema: z.object({
+	const recoveryFeedSchema = z.object({
+				action: z.literal("feed_eligibility"),
 				campaign_id: z.string().regex(/^\d{1,20}$/).optional(),
 				item_ids: z.array(z.string().regex(recoveryItemIdPattern)).min(1).max(50).optional(),
 				limit: z.number().int().min(1).max(500).default(250),
-			}).strict(),
-		},
-		async ({ campaign_id, item_ids, limit }) => {
+			}).strict();
+	const readRecoveryFeed = async ({ campaign_id, item_ids, limit }: z.infer<typeof recoveryFeedSchema>) => {
 			try {
 				const customerId = recoveryGoogleCustomer();
 				const filters: string[] = [
@@ -9997,20 +9965,15 @@ function createServer() {
 			} catch (error) {
 				return toolError(error);
 			}
-		},
-	);
+	};
 
-	server.registerTool(
-		"reconcile_google_ads_order_clicks",
-		{
-			description: "Check the actual Google Ads click campaign for up to five specified WooCommerce orders, using their stored native GCLID and explicit possible click dates. Returns matches without raw click IDs, personal data or changes. A missing match is inconclusive, particularly for unsupported inventory, another account, date mismatch or consent-limited tracking.",
-			inputSchema: z.object({
+	const recoveryClickSchema = z.object({
+				action: z.literal("order_clicks"),
 				order_ids: z.array(z.number().int().positive().max(2147483647)).min(1).max(5),
 				click_dates: z.array(z.string().regex(recoveryDatePattern).refine(recoveryValidDate)).min(1).max(5)
 					.describe("Possible click dates in the Google Ads account timezone; one date per underlying query, within the last 90 days."),
-			}).strict(),
-		},
-		async ({ order_ids, click_dates }) => {
+			}).strict();
+	const readRecoveryClicks = async ({ order_ids, click_dates }: z.infer<typeof recoveryClickSchema>) => {
 			try {
 				const customerId = recoveryGoogleCustomer();
 				const dates = Array.from(new Set(click_dates));
@@ -10076,8 +10039,7 @@ function createServer() {
 				// No upstream error text here: Woo/API messages may contain private data.
 				return toolError(new Error("Read-only order click reconciliation could not be completed. Verify known order IDs, account identity and dates within the last 90 days."));
 			}
-		},
-	);
+	};
 
 
 	// Show actionable tracking parameters without exposing possible tokens in
@@ -10110,15 +10072,11 @@ function createServer() {
 			})) : [],
 		final_urls: Array.isArray(entity?.finalUrls) ? entity.finalUrls.map(recoveryTrackingSummary) : [],
 	});
-	server.registerTool(
-		"get_google_ads_tracking_diagnostics",
-		{
-			description: "Read currently configured auto-tagging, tracking templates, URL suffixes, custom parameters and asset-group landing URL attribution markers for specific Blindmotion campaign IDs. Returns campaign identifiers and tracking markers, not raw templates, credentials or click IDs. Read-only.",
-			inputSchema: z.object({
+	const recoveryTrackingSchema = z.object({
+				action: z.literal("tracking_settings"),
 				campaign_ids: z.array(z.string().regex(/^\d{1,20}$/)).min(1).max(10),
-			}).strict(),
-		},
-		async ({ campaign_ids }) => {
+			}).strict();
+	const readRecoveryTracking = async ({ campaign_ids }: z.infer<typeof recoveryTrackingSchema>) => {
 			try {
 				const customerId = recoveryGoogleCustomer();
 				const ids = Array.from(new Set(campaign_ids)).join(",");
@@ -10147,8 +10105,40 @@ function createServer() {
 			} catch {
 				return toolError(new Error("Tracking diagnostics could not verify the configured account and account-level reporting fields."));
 			}
+	};
+
+
+	server.registerTool(
+		"get_google_ads_product_performance",
+		{
+			description:
+				"Return read-only Shopping and Performance Max product performance by Merchant Center item for a date range, or use the optional diagnostic action for current feed eligibility, order click matching, or tracking settings. Diagnostics are read-only; the required start_date/end_date are used only for product performance.",
+			inputSchema: z.object({
+				...googleAdsDateSchema,
+				diagnostic: z.discriminatedUnion("action", [recoveryFeedSchema, recoveryClickSchema, recoveryTrackingSchema]).optional(),
+				limit: z.number().int().min(1).max(1000).default(250),
+			}),
+		},
+		async ({ start_date, end_date, limit, diagnostic }) => {
+			if (diagnostic?.action === "feed_eligibility") return readRecoveryFeed(diagnostic);
+			if (diagnostic?.action === "order_clicks") return readRecoveryClicks(diagnostic);
+			if (diagnostic?.action === "tracking_settings") return readRecoveryTracking(diagnostic);
+			try {
+				const rows = await googleAdsSearch(`
+					SELECT campaign.id, campaign.name, segments.product_item_id,
+						segments.product_title, segments.product_brand,
+						segments.product_type_l1, ${googleAdsMetricFields}
+					FROM shopping_performance_view
+					WHERE segments.date BETWEEN '${start_date}' AND '${end_date}'
+					ORDER BY metrics.cost_micros DESC LIMIT ${limit}
+				`);
+				return toolResult({ start_date, end_date, data: normalizeGoogleAdsRows(rows) });
+			} catch (error) {
+				return toolError(error);
+			}
 		},
 	);
+
 
 	/* Reusable guarded product Performance Max tools. Product identity is verified
 	 * against live WooCommerce and every campaign is created PAUSED. */
