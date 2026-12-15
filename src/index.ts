@@ -9914,17 +9914,215 @@ function createServer() {
 		},
 	);
 
+
+	// Read-only recovery diagnostics. Keep the configured Ads account fixed and
+	// never return personal data or the raw click identifiers from WooCommerce.
+	const recoveryGoogleCustomer = () => {
+		const { customerId } = getGoogleAdsConfig();
+		if (customerId !== GOOGLE_ADS_PRODUCT_PMAX_CUSTOMER_ID) {
+			throw new Error("Unexpected Google Ads account for Blindmotion recovery diagnostics.");
+		}
+		return customerId;
+	};
+	const recoveryDatePattern = /^\d{4}-\d{2}-\d{2}$/;
+	const recoveryValidDate = (date: string) => {
+		const time = Date.parse(date + "T00:00:00Z");
+		return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === date;
+	};
+	const recoveryItemIdPattern = /^[A-Za-z0-9_.:-]{1,150}$/;
+	const recoveryClickIdPattern = /^[A-Za-z0-9_-]{10,512}$/;
+
+	const recoveryFeedSchema = z.object({
+				action: z.literal("feed_eligibility"),
+				campaign_id: z.string().regex(/^\d{1,20}$/).optional(),
+				item_ids: z.array(z.string().regex(recoveryItemIdPattern)).min(1).max(50).optional(),
+				limit: z.number().int().min(1).max(500).default(250),
+			}).strict();
+	const readRecoveryFeed = async ({ campaign_id, item_ids, limit }: z.infer<typeof recoveryFeedSchema>) => {
+			try {
+				const customerId = recoveryGoogleCustomer();
+				const filters: string[] = [
+					"shopping_product.merchant_center_id = " + GOOGLE_ADS_PRODUCT_PMAX_MERCHANT_ID,
+				];
+				if (campaign_id) filters.push("shopping_product.campaign = 'customers/" + customerId + "/campaigns/" + campaign_id + "'");
+				if (item_ids) filters.push("shopping_product.item_id IN (" + item_ids.map(id => "'" + id + "'").join(",") + ")");
+				const query = "SELECT shopping_product.resource_name, shopping_product.merchant_center_id, shopping_product.channel, shopping_product.language_code, shopping_product.feed_label, shopping_product.item_id, shopping_product.title, shopping_product.price_micros, shopping_product.currency_code, shopping_product.status, shopping_product.issues" +
+					(campaign_id ? ", shopping_product.campaign, campaign.name" : "") +
+					" FROM shopping_product WHERE " + filters.join(" AND ") + " LIMIT " + (limit + 1);
+				const rows = await googleAdsSearch(query);
+				return toolResult({
+					customer_id: customerId,
+					merchant_center_id: GOOGLE_ADS_PRODUCT_PMAX_MERCHANT_ID,
+					campaign_id: campaign_id ?? null,
+					requested_item_ids: item_ids ?? null,
+					truncated: rows.length > limit,
+					products: rows.slice(0, limit).map(row => ({
+						campaign: row.campaign ?? null,
+						product: row.shoppingProduct ?? null,
+					})),
+					note: "Current Google Ads-visible inventory, not Merchant Center source settings or complete Merchant Center diagnostics. No result does not establish disapproval.",
+				});
+			} catch (error) {
+				return toolError(error);
+			}
+	};
+
+	const recoveryClickSchema = z.object({
+				action: z.literal("order_clicks"),
+				order_ids: z.array(z.number().int().positive().max(2147483647)).min(1).max(5),
+				click_dates: z.array(z.string().regex(recoveryDatePattern).refine(recoveryValidDate)).min(1).max(5)
+					.describe("Possible click dates in the Google Ads account timezone; one date per underlying query, within the last 90 days."),
+			}).strict();
+	const readRecoveryClicks = async ({ order_ids, click_dates }: z.infer<typeof recoveryClickSchema>) => {
+			try {
+				const customerId = recoveryGoogleCustomer();
+				const dates = Array.from(new Set(click_dates));
+				const accountRows = await googleAdsSearch("SELECT customer.id, customer.time_zone, customer.auto_tagging_enabled FROM customer LIMIT 1");
+				const account = accountRows[0]?.customer;
+				if (String(account?.id) !== customerId || typeof account?.timeZone !== "string") {
+					throw new Error("Google Ads account or timezone could not be verified.");
+				}
+				const today = new Intl.DateTimeFormat("en-CA", { timeZone: account.timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+				const dayMs = 86400000;
+				for (const date of dates) {
+					const age = (Date.parse(today + "T00:00:00Z") - Date.parse(date + "T00:00:00Z")) / dayMs;
+					if (!Number.isFinite(age) || age < 0 || age > 90) throw new Error("Click dates must be within the last 90 days in the Google Ads account timezone.");
+				}
+				const orders = [];
+				for (const order_id of Array.from(new Set(order_ids))) {
+					const response = await wcFetch("orders/" + order_id);
+					const order = await response.json<any>();
+					if (Number(order?.id) !== order_id) throw new Error("A requested WooCommerce order could not be verified.");
+					const attribution = safeOrderAttribution(order);
+					const clickId = typeof attribution.gclid === "string" && recoveryClickIdPattern.test(attribution.gclid) ? attribution.gclid : null;
+					const recordedCampaignId = typeof attribution.gad_campaignid === "string" && /^\d{1,20}$/.test(attribution.gad_campaignid) ? attribution.gad_campaignid : null;
+					orders.push({ order_id, clickId, recordedCampaignId, hasGbraid: Boolean(attribution.gbraid), matches: [] as {click_date: string; campaign_id: string | null; campaign_name: string | null; ad_group_id: string | null; ad_group_name: string | null}[] });
+				}
+				const clickIds = Array.from(new Set(orders.flatMap(order => order.clickId ? [order.clickId] : [])));
+				if (clickIds.length) {
+					for (const date of dates) {
+						const query = "SELECT click_view.gclid, campaign.id, campaign.name, ad_group.id, ad_group.name FROM click_view WHERE segments.date = '" + date + "' AND click_view.gclid IN (" + clickIds.map(id => "'" + id + "'").join(",") + ")";
+						let rows: any[];
+						try {
+							rows = await googleAdsSearch(query);
+						} catch {
+							// Google API error messages can contain the click ID in the query.
+							throw new Error("Google Ads click-view request failed for " + date + "; no click-ID details are exposed. Check report support, permissions and query date.");
+						}
+						for (const row of rows) {
+							for (const order of orders) {
+								if (!order.clickId || order.clickId !== row.clickView?.gclid) continue;
+								order.matches.push({
+									click_date: date,
+									campaign_id: row.campaign?.id ? String(row.campaign.id) : null,
+									campaign_name: row.campaign?.name ?? null,
+									ad_group_id: row.adGroup?.id ? String(row.adGroup.id) : null,
+									ad_group_name: row.adGroup?.name ?? null,
+								});
+							}
+						}
+					}
+				}
+				return toolResult({
+					customer_id: customerId, account_time_zone: account.timeZone,
+					auto_tagging_enabled: account.autoTaggingEnabled ?? null,
+					click_dates: dates,
+					orders: orders.map(({ order_id, clickId, recordedCampaignId, hasGbraid, matches }) => ({
+						order_id, recorded_gad_campaignid: recordedCampaignId,
+						has_valid_gclid: Boolean(clickId), has_gbraid: hasGbraid,
+						status: !clickId ? "NO_VALID_GCLID" : !matches.length ? "NO_MATCH_IN_CHECKED_DATES" : "MATCH_FOUND",
+						matches,
+					})),
+					note: "Click match is an acquired click identity, not Ads conversion credit or proof of the ultimate sale's causation. No match is inconclusive; raw WooCommerce attribution is unchanged.",
+				});
+			} catch {
+				// No upstream error text here: Woo/API messages may contain private data.
+				return toolError(new Error("Read-only order click reconciliation could not be completed. Verify known order IDs, account identity and dates within the last 90 days."));
+			}
+	};
+
+
+	// Show actionable tracking parameters without exposing possible tokens in
+	// third-party tracking templates or landing URLs.
+	const recoveryTrackingSummary = (value: unknown) => {
+		const raw = typeof value === "string" ? value : "";
+		const campaignParameters = Array.from(raw.matchAll(/(?:^|[?&])((?:gad_campaignid|campaignid|campaign_id|utm_campaign|utm_id|adgroupid|ad_group_id))=([^&#]*)/gi))
+			.map(match => {
+				let decoded = match[2];
+				try { decoded = decodeURIComponent(decoded); } catch {}
+				return { name: match[1].toLowerCase(), value: /^(?:\d{1,20}|\{(?:campaignid|adgroupid|_campaignid|_campaign|_adgroupid)\})$/i.test(decoded) ? decoded : "[non-numeric or custom value]" };
+			});
+		return {
+			configured: raw.length > 0,
+			uses_campaignid_macro: /\{campaignid\}/i.test(raw),
+			uses_adgroupid_macro: /\{adgroupid\}/i.test(raw),
+			campaign_parameters: campaignParameters,
+		};
+	};
+	const recoveryTrackingResource = (entity: any) => ({
+		id: entity?.id ?? null,
+		name: entity?.name ?? null,
+		status: entity?.status ?? null,
+		tracking_url_template: recoveryTrackingSummary(entity?.trackingUrlTemplate),
+		final_url_suffix: recoveryTrackingSummary(entity?.finalUrlSuffix),
+		custom_parameters: Array.isArray(entity?.urlCustomParameters)
+			? entity.urlCustomParameters.map((p: any) => ({
+				key: typeof p?.key === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(p.key) ? p.key : "[redacted]",
+				value: typeof p?.value === "string" && /^\d{1,20}$/.test(p.value) ? p.value : "[redacted]",
+			})) : [],
+		final_urls: Array.isArray(entity?.finalUrls) ? entity.finalUrls.map(recoveryTrackingSummary) : [],
+	});
+	const recoveryTrackingSchema = z.object({
+				action: z.literal("tracking_settings"),
+				campaign_ids: z.array(z.string().regex(/^\d{1,20}$/)).min(1).max(10),
+			}).strict();
+	const readRecoveryTracking = async ({ campaign_ids }: z.infer<typeof recoveryTrackingSchema>) => {
+			try {
+				const customerId = recoveryGoogleCustomer();
+				const ids = Array.from(new Set(campaign_ids)).join(",");
+				const accountRows = await googleAdsSearch("SELECT customer.id, customer.auto_tagging_enabled, customer.time_zone, customer.tracking_url_template, customer.final_url_suffix FROM customer LIMIT 1");
+				if (String(accountRows[0]?.customer?.id) !== customerId) throw new Error("Unexpected reporting account.");
+				const account = accountRows[0].customer;
+				const queries = [
+					{ scope: "campaigns", field: "campaign", query: "SELECT campaign.id, campaign.name, campaign.status, campaign.tracking_url_template, campaign.final_url_suffix, campaign.url_custom_parameters FROM campaign WHERE campaign.id IN (" + ids + ")" },
+					{ scope: "ad_groups", field: "adGroup", query: "SELECT campaign.id, ad_group.id, ad_group.name, ad_group.status, ad_group.tracking_url_template, ad_group.final_url_suffix, ad_group.url_custom_parameters FROM ad_group WHERE campaign.id IN (" + ids + ") LIMIT 501" },
+					{ scope: "asset_groups", field: "assetGroup", query: "SELECT campaign.id, asset_group.id, asset_group.name, asset_group.status, asset_group.tracking_url_template, asset_group.final_url_suffix, asset_group.url_custom_parameters, asset_group.final_urls FROM asset_group WHERE campaign.id IN (" + ids + ") LIMIT 501" },
+				];
+				const reports = [];
+				for (const report of queries) {
+					try {
+						const rows = await googleAdsSearch(report.query);
+						reports.push({
+							scope: report.scope,
+							truncated: rows.length > 500,
+							data: rows.slice(0, 500).map(row => ({ campaign_id: row.campaign?.id ?? null, ...recoveryTrackingResource(row[report.field]) })),
+						});
+					} catch {
+						reports.push({ scope: report.scope, error: "This tracking scope could not be retrieved; check API field support and permissions." });
+					}
+				}
+				return toolResult({ customer_id: customerId, auto_tagging_enabled: account.autoTaggingEnabled ?? null, account_time_zone: account.timeZone ?? null, account_tracking: recoveryTrackingResource(account), campaigns_requested: campaign_ids, reports, note: "Configuration snapshot only. No historical attribution or campaign settings have been modified." });
+			} catch {
+				return toolError(new Error("Tracking diagnostics could not verify the configured account and account-level reporting fields."));
+			}
+	};
+
+
 	server.registerTool(
 		"get_google_ads_product_performance",
 		{
 			description:
-				"Return read-only Shopping and Performance Max product performance by Merchant Center item for a date range.",
+				"Return read-only Shopping and Performance Max product performance by Merchant Center item for a date range, or use the optional diagnostic action for current feed eligibility, order click matching, or tracking settings. Diagnostics are read-only; the required start_date/end_date are used only for product performance.",
 			inputSchema: z.object({
 				...googleAdsDateSchema,
+				diagnostic: z.discriminatedUnion("action", [recoveryFeedSchema, recoveryClickSchema, recoveryTrackingSchema]).optional(),
 				limit: z.number().int().min(1).max(1000).default(250),
 			}),
 		},
-		async ({ start_date, end_date, limit }) => {
+		async ({ start_date, end_date, limit, diagnostic }) => {
+			if (diagnostic?.action === "feed_eligibility") return readRecoveryFeed(diagnostic);
+			if (diagnostic?.action === "order_clicks") return readRecoveryClicks(diagnostic);
+			if (diagnostic?.action === "tracking_settings") return readRecoveryTracking(diagnostic);
 			try {
 				const rows = await googleAdsSearch(`
 					SELECT campaign.id, campaign.name, segments.product_item_id,
