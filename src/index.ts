@@ -1753,6 +1753,142 @@ async function runKnownNonRetailFeedCleanup(
 	});
 }
 
+
+// Fixed source-controlled curtain offer release. Never accepts arbitrary PHP, URL,
+// snippet ID, product ID, price, credentials, or feed attributes.
+const curtainGoogleOfferActions = ["preview_curtain_stage_landing","apply_curtain_stage_landing","preview_curtain_live_landing","apply_curtain_live_landing","preview_curtain_live_feed","apply_curtain_live_feed","preview_curtain_stage_landing_rollback","apply_curtain_stage_landing_rollback","preview_curtain_live_landing_rollback","apply_curtain_live_landing_rollback","preview_curtain_live_feed_rollback","apply_curtain_live_feed_rollback"] as const;
+const curtainGoogleOfferLandingCode = "/** Blindmotion fixed Google curtain example offer v1.0.0. No catalogue, cart-price, order, or feed write. */\ndefined('ABSPATH') || exit;\nif (!class_exists('BM_Google_Curtain_Offer_202612', false)) {\nfinal class BM_Google_Curtain_Offer_202612 {\n    const IMAGE = 'https://online.blindmotion.com.au/wp-content/uploads/2026/09/01-single-sheer-white-track.png';\n    const TITLE = 'Custom Made Outlook Polar Single Sheer Curtain – 1000 × 1000 mm';\n    const DESCRIPTION = 'One made-to-order Outlook Polar single sheer curtain, finished track width 1000 mm, measured height 1000 mm, 10 mm floor clearance, S-Wave heading, manual operation, ceiling fix and stack left. Delivery is calculated separately where applicable.';\n    private static $initialized = false;\n    public static function host(): string {\n        $home = strtolower((string) wp_parse_url(home_url(), PHP_URL_HOST));\n        $site = strtolower((string) wp_parse_url(site_url(), PHP_URL_HOST));\n        return $home === $site && in_array($home, array('online.blindmotion.com.au','staging-online.blindmotion.com.au'),true) ? $home : '';\n    }\n    public static function eligible($p): bool {\n        return self::host() !== '' && $p instanceof WC_Product && $p->get_id() === 1298 &&\n            $p->get_slug() === 'double-curtains' && $p->get_name() === 'Custom Made Curtains' &&\n            $p->get_status() === 'publish' && $p->is_in_stock();\n    }\n    public static function link(): string {\n        return home_url('/double-curtains/?curtain=sheer&bm_offer=entry-sheer#design-order');\n    }\n    public static function price($p): ?float {\n        if (!self::eligible($p) || !class_exists('BM_Curtain_Commerce') ||\n            BM_Curtain_Commerce::product_id() !== 1298) return null;\n        if (self::host() === 'online.blindmotion.com.au' && !BM_Curtain_Commerce::enabled()) return null;\n        try {\n            $q = BM_Curtain_Commerce::quote(array('type'=>'sheer','width'=>'1000','drop'=>'990',\n                'sheer'=>'Outlook','blockout'=>'','heading'=>'swave','operation'=>'manual','mount'=>'ceiling',\n                'delivery'=>'sydney','quantity'=>'1'));\n            $amount = $q['discountedIncGst'] ?? null;\n            if (!is_numeric($amount) || !is_finite((float)$amount) || (float)$amount <= 0 ||\n                ($q['currency'] ?? '') !== 'AUD' || (int)($q['quantity'] ?? 0) !== 1 ||\n                abs((float)$amount - (float)($q['productTotalIncGst'] ?? -1)) > 0.001) return null;\n            return round((float)$amount,2);\n        } catch (Throwable $e) { return null; }\n    }\n    private static function is_offer(): bool {\n        return self::host() !== '' && !is_admin() && function_exists('is_product') && is_product() &&\n            (int)get_queried_object_id() === 1298 && ($_SERVER['REQUEST_METHOD'] ?? '') === 'GET' &&\n            isset($_GET['bm_offer'], $_GET['curtain']) && $_GET['bm_offer'] === 'entry-sheer' &&\n            $_GET['curtain'] === 'sheer' && !isset($_GET['_edit']);\n    }\n    public static function footer(): void {\n        if (!self::is_offer() || !function_exists('wc_get_product')) return;\n        $p = wc_get_product(1298);\n        $price = self::price($p);\n        if ($price === null) return;\n        $formatted = number_format($price,2,'.','');\n        echo '<section id=\"bm-google-curtain-offer-v1\" data-offer-price=\"'.esc_attr($formatted).'\" data-offer-ready=\"no\" style=\"box-sizing:border-box;max-width:100%;margin:16px 0;padding:20px;background:#edf4f4;border:1px solid #b7c8cb;border-radius:6px\">';\n        echo '<h2>Outlook Polar single sheer curtain</h2><p><strong style=\"font-size:26px\">$'.esc_html($formatted).' inc GST</strong> for one configured curtain.</p>';\n        echo '<p>Finished track width 1,000 mm × measured height 1,000 mm. S-Wave heading, manual operation, ceiling fix, stack left, 10 mm floor clearance. Delivery calculated separately where applicable.</p>';\n        echo '<img src=\"'.esc_url(self::IMAGE).'\" alt=\"Single sheer curtain with light fabric and white track\" width=\"240\" height=\"240\" style=\"max-width:100%;height:auto;display:block\" loading=\"eager\">';\n        echo '<p data-bm-offer-status>Choose the advertised configuration in the form above. Enter your room name and delivery postcode to order.</p></section>';\n        if (self::host() === 'online.blindmotion.com.au') {\n            $schema = array('@context'=>'https://schema.org','@type'=>'Product','name'=>self::TITLE,'image'=>self::IMAGE,\n                'description'=>self::DESCRIPTION,'sku'=>'gla_1298','offers'=>array('@type'=>'Offer','url'=>self::link(),\n                'price'=>$formatted,'priceCurrency'=>'AUD','availability'=>'https://schema.org/InStock','itemCondition'=>'https://schema.org/NewCondition'));\n            echo '<script type=\"application/ld+json\" id=\"bm-google-curtain-offer-schema\">'.wp_json_encode($schema,JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT).'</script>';\n        }\n        $script = <<<'BM_CURTAIN_OFFER_JS'\n(function(){\n'use strict';\nvar card=document.getElementById('bm-google-curtain-offer-v1');\nif(!card)return;\nvar cancelled=false, done=false;\nfunction cancel(){cancelled=true;}\ndocument.addEventListener('pointerdown',cancel,{once:true,capture:true});\ndocument.addEventListener('keydown',cancel,{once:true,capture:true});\nfunction prepare(){\n if(cancelled||done)return;\n var form=document.querySelector('.bm-curtain-preview form.cart');\n if(!form)return;\n var parent=document.getElementById('design-order');if(parent&&card.parentElement!==parent)parent.insertBefore(card,parent.firstChild);\n var choices=[['de9a14efa7384','b5d06'],['92db9fc815954','ae735'],['01e92c8d8fda6','e51bb'],['ce4ef1711247d','74662'],['1ec58999a2604','aa3e1'],['7d9ace48b263b','16454'],['641aed8f41e6e','07ed7']];\n var fields=[['d2642c11afeef','1000'],['e4ce7162e0fe5','1000']];\n var radio=function(f,v){return form.querySelector('.field-'+f+' input[type=radio][value=\"'+v+'\"]');};\n var number=function(f){return form.querySelector('.field-'+f+' input:not([type=hidden])');};\n for(var i=0;i<choices.length;i++){\n  var x=radio(choices[i][0],choices[i][1]);\n  if(!x||x.disabled)return;\n  if(!x.checked){x.click();if(!x.checked)return;}\n }\n for(var j=0;j<fields.length;j++){\n  var n=number(fields[j][0]);if(!n||n.disabled)return;\n  if(n.value!==fields[j][1]){n.value=fields[j][1];n.dispatchEvent(new Event('input',{bubbles:true}));n.dispatchEvent(new Event('change',{bubbles:true}));}\n }\n var qty=document.getElementById('bm-curtain-price-quantity');\n if(qty&&qty.value!=='1'){qty.value='1';qty.dispatchEvent(new Event('input',{bubbles:true}));}\n var floor=document.getElementById('bm-curtain-floor-clearance');\n if(floor&&floor.value!=='10'){floor.value='10';floor.dispatchEvent(new Event('input',{bubbles:true}));}\n if(!choices.every(function(a){var x=radio(a[0],a[1]);return x&&x.checked&&!x.disabled;})||!fields.every(function(a){var x=number(a[0]);return x&&x.value===a[1];}))return;\n done=true;card.dataset.offerReady='yes';\n var status=card.querySelector('[data-bm-offer-status]');if(status)status.textContent='The advertised configuration is selected below. Enter your room name and delivery postcode to order. You can change any option; the live price will update.';\n}\nfunction start(){prepare();if(!done&&!cancelled)setTimeout(prepare,250);if(!done&&!cancelled)setTimeout(prepare,1000);}\nif(document.readyState==='complete')start();else window.addEventListener('load',start,{once:true});\n})();\nBM_CURTAIN_OFFER_JS;\n        echo '<script id=\"bm-google-curtain-offer-script\">'.$script.'</script>';\n    }\n    public static function init(): void {\n        if (self::$initialized) return;\n        self::$initialized = true;\n        add_action('wp_footer',array(__CLASS__,'footer'),130);\n    }\n}\nBM_Google_Curtain_Offer_202612::init();\n}";
+const curtainGoogleOfferFeedCode = "/** Blindmotion fixed Google curtain feed mapping v1.0.0. No WooCommerce price or product writes. */\ndefined('ABSPATH') || exit;\nif (!class_exists('BM_Google_Curtain_Feed_202612',false)) {\nfinal class BM_Google_Curtain_Feed_202612 {\n    private static $initialized = false;\n    private static function price($p): ?float {\n        if (!class_exists('BM_Google_Curtain_Offer_202612') ||\n            BM_Google_Curtain_Offer_202612::host() !== 'online.blindmotion.com.au' ||\n            !BM_Google_Curtain_Offer_202612::eligible($p) ||\n            wp_get_attachment_url(9539) !== BM_Google_Curtain_Offer_202612::IMAGE) return null;\n        return BM_Google_Curtain_Offer_202612::price($p);\n    }\n    public static function price_filter($original,$p,$tax_excluded) {\n        if ($tax_excluded) return $original;\n        $amount=self::price($p);\n        return $amount===null ? $original : $amount;\n    }\n    public static function attributes($attributes,$p,$adapter) {\n        if (self::price($p)===null) return $attributes;\n        $attributes['title']=BM_Google_Curtain_Offer_202612::TITLE;\n        $attributes['description']=BM_Google_Curtain_Offer_202612::DESCRIPTION;\n        $attributes['link']=BM_Google_Curtain_Offer_202612::link();\n        $attributes['imageLink']=BM_Google_Curtain_Offer_202612::IMAGE;\n        $attributes['additionalImageLinks']=array();\n        $attributes['color']='Polar';\n        $attributes['size']='1000 x 1000 mm';\n        return $attributes;\n    }\n    public static function init(): void {\n        if(self::$initialized)return;\n        self::$initialized=true;\n        add_filter('woocommerce_gla_product_attribute_value_price',array(__CLASS__,'price_filter'),9999,3);\n        add_filter('woocommerce_gla_product_attribute_values',array(__CLASS__,'attributes'),9999,3);\n    }\n}\nBM_Google_Curtain_Feed_202612::init();\n}";
+const curtainGoogleOfferLandingName = "Blindmotion — Google curtain offer landing v1";
+const curtainGoogleOfferFeedName = "Blindmotion — Google curtain offer mapping v1";
+const curtainGoogleOfferConfirmation = "CONFIRM FIXED CURTAIN OFFER RELEASE";
+async function runCurtainGoogleOffer(action: typeof curtainGoogleOfferActions[number], expected?: string, confirmation?: string) {
+	const staging = action.includes("_stage_");
+	const isFeed = action.includes("_feed");
+	const rollback = action.endsWith("_rollback");
+	const apply = action.startsWith("apply_");
+	const liveOrigin = "https://online.blindmotion.com.au";
+	const stageOrigin = "https://staging-online.blindmotion.com.au";
+	const origin = staging ? stageOrigin : liveOrigin;
+	const stageAccess = stagingPluginDeploymentAccess();
+	if (stageAccess.baseUrl !== stageOrigin) throw new Error("Unexpected staging origin");
+	const auth = staging ? stageAccess.auth : getWpWriteAuthHeader();
+	const name = isFeed ? curtainGoogleOfferFeedName : curtainGoogleOfferLandingName;
+	const code = isFeed ? curtainGoogleOfferFeedCode : curtainGoogleOfferLandingCode;
+	const canonical = (s: string) => s.replace(/\r\n/g,"\n").trim();
+	const digest = (value: unknown) => sha256Hex(new TextEncoder().encode(JSON.stringify(value)));
+	const snippetPath = "/wp-json/code-snippets/v1/snippets";
+	async function request(url: string, authorization: string, body?: unknown): Promise<any> {
+		const response = await fetch(url, {
+			method: body === undefined ? "GET" : "POST",
+			redirect: "manual", signal: AbortSignal.timeout(20000),
+			headers: { Authorization: authorization, Accept: "application/json", "Cache-Control": "no-cache, no-store",
+				...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+			...(body === undefined ? {} : { body: JSON.stringify(body) }),
+		});
+		if (!response.ok) throw new Error("Curtain offer source operation rejected: HTTP " + response.status);
+		return response.json<any>();
+	}
+	async function readSnippet(site: string, authorization: string, snippetName: string, source: string) {
+		const rows = await request(site + snippetPath + "?_fields=id,name,code,scope,active", authorization);
+		if (!Array.isArray(rows)) throw new Error("Unexpected snippets collection");
+		const matches = rows.filter((r: any) => r?.name === snippetName);
+		if (matches.length > 1) throw new Error("Ambiguous fixed curtain snippet; no write allowed");
+		if (!matches.length) return null;
+		const row = matches[0];
+		if (!Number.isInteger(row.id) || row.id <= 0) throw new Error("Invalid snippet identity");
+		const r = await request(site + snippetPath + "/" + row.id, authorization);
+		if (r?.id !== row.id || r.name !== snippetName || r.scope !== "global" ||
+			typeof r.code !== "string" || canonical(r.code) !== canonical(source) ||
+			typeof r.active !== "boolean") throw new Error("Existing fixed snippet differs from reviewed source; refusing overwrite");
+		return { id: r.id as number, active: r.active as boolean, source_sha256: await digest(canonical(r.code)) };
+	}
+	async function product() {
+		const p = await request(origin + "/wp-json/wc/v3/products/1298?context=edit", staging ? stagingProductImageAccess().auth : getAuthHeader());
+		if (p?.id !== 1298 || p.name !== "Custom Made Curtains" || p.slug !== "double-curtains" ||
+			p.status !== "publish" || p.type !== "simple" || p.catalog_visibility !== (staging ? "hidden":"visible") ||
+			p.stock_status !== "instock" || typeof p.price !== "string" || !/^0+(?:\.0+)?$/.test(p.price) ||
+			!Array.isArray(p.meta_data)) throw new Error("Unexpected live/staging curtain product identity or price; no release");
+		const meta = (key: string) => p.meta_data.filter((m: any) => m?.key === key);
+		const promotion = meta("_blindmotion_product_promotion_key");
+		// Product identity, WAPF, pricing, catalogue and image invariants; no raw metadata returned.
+		return { id: p.id, price: p.price, catalogue: p.catalog_visibility,
+			invariant_sha256: await digest([p.id,p.name,p.slug,p.type,p.status,p.catalog_visibility,p.price,p.regular_price,p.sale_price,p.stock_status,p.images.map((v:any)=>v.id),p.description,p.short_description,meta("_wapf_fieldgroup"),promotion]),
+			feed_visibility: meta("_wc_gla_visibility")[0]?.value ?? null,
+			feed_status: meta("_wc_gla_sync_status")[0]?.value ?? null };
+	}
+	async function publicOffer(site: string) {
+		const link = site + "/double-curtains/?curtain=sheer&bm_offer=entry-sheer";
+		const r = await fetch(link, {method:"GET",redirect:"manual",signal:AbortSignal.timeout(20000),
+			headers: {Accept:"text/html","Cache-Control":"no-cache, no-store"}});
+		if (!r.ok) return { status:r.status, verified:false, price:null };
+		const html = await r.text();
+		const match = html.match(/id=["']bm-google-curtain-offer-v1["'][^>]*data-offer-price=["']([0-9]+\.[0-9]{2})["']/);
+		const price = match ? Number(match[1]) : null;
+		const verified = price !== null && price > 0 && html.includes("Outlook Polar single sheer curtain") &&
+			html.includes("bm-google-curtain-offer-script") && (site === stageOrigin || html.includes("bm-google-curtain-offer-schema"));
+		return {status:r.status, verified, price};
+	}
+	const before = await product();
+	if (!staging && before.feed_visibility !== "sync-and-show") throw new Error("Unexpected curtain feed visibility");
+	const current = await readSnippet(origin,auth,name,code);
+	let prerequisites: unknown = {};
+	if (!rollback && !staging) {
+		const stage = await readSnippet(stageOrigin,stageAccess.auth,curtainGoogleOfferLandingName,curtainGoogleOfferLandingCode);
+		const stagePublic = await publicOffer(stageOrigin);
+		if (!stage?.active || !stagePublic.verified || stagePublic.price !== 180) throw new Error("Staging landing not verified at the known staged fixture price");
+		if (isFeed) {
+			const liveLanding = await readSnippet(liveOrigin,auth,curtainGoogleOfferLandingName,curtainGoogleOfferLandingCode);
+			const livePublic = await publicOffer(liveOrigin);
+			if (!liveLanding?.active || !livePublic.verified || livePublic.price !== 195) throw new Error("Live advertised landing price is not verified at the checkout-tested AUD195");
+			prerequisites = {stage,stagePublic,liveLanding,livePublic};
+		} else prerequisites = {stage,stagePublic};
+	}
+	if (rollback && !staging && !isFeed) {
+		const feed = await readSnippet(liveOrigin,auth,curtainGoogleOfferFeedName,curtainGoogleOfferFeedCode);
+		if (feed?.active) throw new Error("Roll back exact feed mapping before deactivating its landing page");
+	}
+	const plan = {origin, name, rollback, product: before, current, source_sha256:await digest(canonical(code)), prerequisites};
+	const plan_sha256 = await digest(plan);
+	if (!apply) return toolResult({write_performed:false,plan,plan_sha256,confirmation_required:curtainGoogleOfferConfirmation});
+	if (expected !== plan_sha256 || confirmation !== curtainGoogleOfferConfirmation) throw new Error("Exact inspected offer plan and confirmation required");
+	let saved = current;
+	if (rollback) {
+		if (current?.active) await request(origin + snippetPath + "/" + current.id, auth, {active:false,code});
+	} else {
+		if (!current) {
+			try { await request(origin + snippetPath, auth, {name,desc:"Fixed reviewed Blindmotion curtain price example; do not edit outside the release.",code,scope:"global",active:false}); }
+			catch { /* reconcile exact title; never blindly retry creation */ }
+			saved = await readSnippet(origin,auth,name,code);
+			if (!saved || saved.active) throw new Error("Inactive owned curtain snippet creation not verified");
+		}
+		if (saved && !saved.active) {
+			try { await request(origin + snippetPath + "/" + saved.id,auth,{active:true,code}); }
+			catch { /* reconcile activation */ }
+		}
+	}
+	const after = await readSnippet(origin,auth,name,code);
+	if ((!rollback && !after?.active) || (rollback && after?.active)) throw new Error("Expected snippet activation state not verified; no feed request made");
+	const productAfter = await product();
+	if (productAfter.invariant_sha256 !== before.invariant_sha256) {
+		if (!rollback && after?.active && !current?.active) await request(origin + snippetPath + "/" + after.id,auth,{active:false,code});
+		throw new Error("Product invariant changed; new snippet deactivation attempted");
+	}
+	let landing: unknown = null;
+	let native: unknown = null;
+	if (!rollback && !isFeed) landing = await publicOffer(origin);
+	if (!rollback && isFeed && !current?.active) {
+		// Native Google for WooCommerce sync request, only actual curtain ID and only show.
+		// No changes to WooCommerce price or other product settings. Reconcile stored and Ads inventory separately.
+		try {
+			const r = await request(liveOrigin + "/wp-json/wc/gla/mc/product-visibility",auth,{ids:[1298],visible:true});
+			native = { success:Array.isArray(r?.success) && r.success.includes(1298) };
+		} catch { native = {success:false,note:"Native resync response uncertain; reconcile source without blind retry"}; }
+	}
+	return toolResult({environment:staging?"staging":"live",host:origin,name,after,rollback,product_invariant_unchanged:true,
+		landing,native,source_after:await product(),note:isFeed?"Stored activation is not Merchant approval. Verify actual Google inventory and exact advertised landing.":"No product, cart or price write. Verify preselected browser fields before activating live feed."});
+}
+
 function stagingPluginDeploymentAccess() {
 	const workerEnv = env as unknown as Record<string, string | undefined>;
 	if (
@@ -5706,16 +5842,20 @@ function createServer() {
 	server.registerTool(
 		"manage_live_site_banner_guarded",
 		{
-			description: `Inspect, preview or apply one exact live Blindmotion Offer Banner 1 change. The tool is fixed to ACF field offer_banner_1 (field_675939fdb3e5c) on the Global Prices & Banners options page. Preview requires the exact current stored HTML, hash-locks the field and rendered homepage state, and performs no write. Apply revalidates the field, writes only that ACF option, verifies exact ACF read-back plus public homepage rendering, and restores the prior value if verification fails. Banner actions cannot change coupons, prices, products, other ACF fields or arbitrary Elementor content. Separate preview_feed_exclusions/apply_feed_exclusions actions use the native Google for WooCommerce API only for six fixed, verified zero-price non-retail records; never modify the actual curtain product, website catalogue visibility, prices, or campaigns. Apply requires exact confirmation: ${SITE_BANNER_CHANGE_CONFIRMATION}`,
+			description: `Inspect, preview or apply one exact live Blindmotion Offer Banner 1 change. The tool is fixed to ACF field offer_banner_1 (field_675939fdb3e5c) on the Global Prices & Banners options page. Preview requires the exact current stored HTML, hash-locks the field and rendered homepage state, and performs no write. Apply revalidates the field, writes only that ACF option, verifies exact ACF read-back plus public homepage rendering, and restores the prior value if verification fails. Separate fixed curtain offer actions preview/apply/rollback the exact source-controlled landing and Google-only mapping; stage first, live landing second, live feed last; no caller-supplied code or prices. Banner actions cannot change coupons, prices, products, other ACF fields or arbitrary Elementor content. Separate preview_feed_exclusions/apply_feed_exclusions actions use the native Google for WooCommerce API only for six fixed, verified zero-price non-retail records; never modify the actual curtain product, website catalogue visibility, prices, or campaigns. Apply requires exact confirmation: ${SITE_BANNER_CHANGE_CONFIRMATION}`,
 			inputSchema: z
 				.object({
-					action: z.enum(["inspect", "preview", "apply", "preview_feed_exclusions", "apply_feed_exclusions"]),
+					action: z.enum(["inspect", "preview", "apply", "preview_feed_exclusions", "apply_feed_exclusions", ...curtainGoogleOfferActions]),
 					expected_current_value: z.string().max(1200).optional(),
 					new_value: z.string().min(8).max(1200).optional(),
 					expected_plan_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 					confirmation: z.string().optional(),
 				})
 				.superRefine((value, ctx) => {
+					if ((curtainGoogleOfferActions as readonly string[]).includes(value.action)) {
+						if (value.action.startsWith("apply_") && (!value.expected_plan_sha256 || value.confirmation !== curtainGoogleOfferConfirmation)) ctx.addIssue({code:z.ZodIssueCode.custom,message:"Exact fixed curtain offer preview hash and confirmation required."});
+						return;
+					}
 					if (value.action === "inspect" || value.action === "preview_feed_exclusions") return;
 					if (value.action === "apply_feed_exclusions") {
 						if (!value.expected_plan_sha256 || value.confirmation !== knownNonRetailFeedConfirmation) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Exact feed exclusion preview hash and confirmation are required." });
@@ -5736,6 +5876,7 @@ function createServer() {
 		},
 		async ({ action, expected_current_value, new_value, expected_plan_sha256, confirmation }) => {
 			try {
+				if ((curtainGoogleOfferActions as readonly string[]).includes(action)) return await runCurtainGoogleOffer(action as typeof curtainGoogleOfferActions[number], expected_plan_sha256, confirmation);
 				if (action === "preview_feed_exclusions" || action === "apply_feed_exclusions") return await runKnownNonRetailFeedCleanup(action, expected_plan_sha256, confirmation);
 				if (
 					action === "apply" &&
