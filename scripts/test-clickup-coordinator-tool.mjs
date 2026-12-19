@@ -7,10 +7,19 @@ test('invalid action combinations and out-of-scope targets never reach the priva
   for(const input of [
     {action:'snapshot'}, {action:'snapshot',scope:'heartbeat',task_id:'14ym01uvycx'},
     {action:'task',task_id:'9258'}, {action:'task',task_id:'14ym01uvycx',url:'https://untrusted.invalid'},
+    {action:'read_report',resource:{kind:'panel'},scope:'portfolio'},
+    {action:'read_report',resource:{kind:'task',task_id:'9258'}},
     {action:'apply_report',plan_sha256:'a'.repeat(64),request_id:'test-request'},
     {action:'evidence',task_id:'14ym01uz1g4',comment_text:'Do not change heartbeat',request_id:'test-request',confirmation:'CONFIRM CLICKUP COORDINATOR REPORT'},
   ]) await assert.rejects(runClickUpCoordinator(input,env));
   assert.equal(calls,0);
+});
+
+test('targeted report reads pass only the selected resource through to the service',async()=>{
+  const input={action:'read_report',resource:{kind:'panel'}};let calls=0;
+  const result={read_only:true,write_performed:false,authority_verified:false,api_requests:1,text:'Current page'};
+  assert.deepEqual(await runClickUpCoordinator(input,{CLICKUP_COORDINATOR:{execute:async r=>{calls++;assert.deepEqual(r,input);return result;}}}),result);
+  assert.equal(calls,1);
 });
 
 test('service absence and RPC errors are explicit without exposing transport details',async()=>{

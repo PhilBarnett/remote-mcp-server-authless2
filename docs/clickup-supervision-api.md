@@ -32,6 +32,21 @@ also reads all three originals, the panel and registry. `include_related=true`
 adds baseline build/workstream records; ordinary cycles need not repeat it.
 `task` retrieves one allowlisted task with its full comment history.
 
+`read_report` retrieves only the selected allowlisted panel, portfolio text or
+original description in one GET. It explicitly does not verify authority or
+comment history. Use it for a changed-page concurrency check or a necessary
+external readback, never as a substitute for the initial complete portfolio
+snapshot and current authority review. A successful mutation already includes
+an independent upstream GET readback: do not repeat a full portfolio snapshot
+merely to verify it again. Evidence posting reuses its fresh authority history
+for marker checks, then independently reads the history back after POST.
+
+With the current three-project pagination, a routine unchanged check costs15
+requests for the full snapshot plus1 for preview and3 for panel apply/readback:
+19 standard API requests. Additional business work, changed-authority checks,
+pagination growth and unresolved writes can legitimately add requests. Counts
+are not quotas that justify skipping evidence. No cadence change is required.
+
 Reporting supports exact-fragment `preview_report` and confirmed `apply_report`
 for the fixed panel, portfolio description or three original task summaries.
 Original authority/audit tails cannot be edited. A fresh source hash must match;
@@ -41,6 +56,23 @@ The service independently reads each actual write back. Plan lifetime is one hou
 `evidence` posts only to an original task, using an exact request-ID marker and
 durable reservation. It cannot post worker receipts/heartbeats or staff/customer
 messages. Unknown acknowledgements reconcile by reads; no automatic write replay.
+
+Mutation success bodies are acknowledgements only: empty or non-JSON 2xx bodies
+are accepted only as a signal to perform the mandatory independent GET. They
+never establish a verified report or comment. Reads still require valid JSON.
+Reports retain the raw pre-write hash lock and return actual/expected hashes.
+Post-write comparison additionally permits a single backslash before an
+intraword underscore in plain prose; code, links, URLs, HTML, other Markdown,
+whitespace and the entire historical/audit tail remain exact. The earlier panel
+snapshot is protected in full. Unexpected differences block verification.
+
+A reserved write can be reconciled by GET after its one-hour plan expiry, without
+another PUT. Expiry still blocks every unreserved mutation. Legacy plans without
+the new readback fingerprint require exact equality; the first live failed
+request `supervisor_panel_20261206T165243Z_api_v1` remains reserved for manual
+audit reconciliation, never a new-ID replay. These response-shape tests are
+simulated regressions, not evidence of the original live acknowledgement's
+unexposed HTTP status/body or acceptance of this unreleased repair.
 
 A dedicated Durable Object serialises access, persists reservations and limits
 this service to60 upstream API calls per minute, leaving headroom under ClickUp's
