@@ -7,7 +7,18 @@ export const PROJECTS = Object.freeze({
   '14ym01ujz0n': {code:'TOTALBLOCK-02', authority:'1300310000741656', home:'1300310000004493'},
   '14ym01uz18p': {code:'PREMIUM-03', authority:'1300310000749895', home:'1300310000007606'},
 });
-const READ_TASKS = new Set([...Object.keys(PROJECTS),'14ym01uz18n','14ym01uz18q','14ym01ukupm','14ym01v0mg7','14ym01uz1g4']);
+// Five owner-admitted originals, read coverage only. Existing REPORT write allowlist
+// remains PROJECTS; no added write, live business, credential, or deployment scope.
+export const READ_ONLY_PROJECTS = Object.freeze({
+  '14ym01v2a7x': {code:'STAFFOPS-04', authority:'1300310000815229', home:'1300310000015173'},
+  '14ym01ure5x': {code:'PARTS-05', authority:'1300310000842805', home:'1300310000010584'},
+  '14ym01ukufq': {code:'EQUINOX-06', authority:'1300310000842875', home:'1300310000008241'},
+  '14ym01uedtu': {code:'CURTAINS-07', authority:'1300310000843026', home:'1300310000003740'},
+  '14ym01urjt9': {code:'FACTORY-08', authority:'1300310000843032', home:'1300310000010612'},
+});
+const SUPERVISED_READ_PROJECTS = Object.freeze({...PROJECTS,...READ_ONLY_PROJECTS});
+const WORKING_CHAT_FIELD = '967a443c-8816-41ce-8656-7e31f6886c8b';
+const READ_TASKS = new Set([...Object.keys(SUPERVISED_READ_PROJECTS),'14ym01uz18n','14ym01uz18q','14ym01ukupm','14ym01v0mg7','14ym01uz1g4']);
 const CONFIRM = 'CONFIRM CLICKUP COORDINATOR REPORT';
 const MAX_BYTES = 1_500_000;
 const encoder = new TextEncoder();
@@ -71,11 +82,16 @@ function makeApi(env,sql,fetcher,clock) {
 }
 function taskShape(task,id) {
   if(!object(task)||String(task.id)!==id||typeof task.name!=='string'||!object(task.list)||!task.list.id) fail('task_identity_unverified');
-  const home=PROJECTS[id]?.home;
+  const home=SUPERVISED_READ_PROJECTS[id]?.home;
   if(home&&String(task.list.id)!==home) fail('original_home_mismatch');
   const description=task.markdown_description??task.description;
   if(typeof description!=='string') fail('task_description_unavailable');
-  return {id,name:task.name,description,status:task.status,archived:task.archived===true,home_list_id:String(task.list.id),date_updated:task.date_updated??null,url:'https://app.clickup.com/t/'+id};
+  // Return only the specific project URL field, not arbitrary other custom fields.
+  const field=Object.hasOwn(SUPERVISED_READ_PROJECTS,id)&&Array.isArray(task.custom_fields)?task.custom_fields.find(f=>f.id===WORKING_CHAT_FIELD):null;
+  const working_chat={field_id:WORKING_CHAT_FIELD,field_returned:!!field,
+    value:typeof field?.value==='string'?field.value:null};
+  const description_truncated_marker=/\\?\[truncated\\?\]\s*$/i.test(description);
+  return {id,name:task.name,description,description_truncated_marker,working_chat,status:task.status,archived:task.archived===true,home_list_id:String(task.list.id),date_updated:task.date_updated??null,url:'https://app.clickup.com/t/'+id};
 }
 async function readTask(api,id) {
   if(!READ_TASKS.has(id)) fail('task_not_allowlisted');
@@ -125,16 +141,23 @@ async function registry(api) {
   fail('registry_page_budget_exhausted');
 }
 function authority(id,task,history,entries) {
-  const p=PROJECTS[id]; const comment=history.comments.find(c=>c.id===p.authority);
+  const p=SUPERVISED_READ_PROJECTS[id];
+  const comment=p.authority?history.comments.find(c=>c.id===p.authority):null;
   const marker='AUTHORITY_GRANTED '+p.code;
-  const present=!!comment&&comment.comment_text.split('\n',1)[0].startsWith(marker);
+  // For the newer records the explicit authority marker may follow NEXT ACTION.
+  // Match only the pinned receipt ID and a complete marker line, never an arbitrary comment.
+  const markerLine=line=>line===marker||line.startsWith(marker+' —');
+  const lines=comment?.comment_text.split(/\r?\n/)??[];
+  const present=p.authority?!!comment&&(PROJECTS[id]?markerLine(lines[0]):lines.some(markerLine)):null;
   const member=entries.tasks.find(t=>t.id===id);
   const status=typeof member?.status==='string'?member.status:member?.status?.status;
-  const revoked=history.comments.some(c=>new RegExp('^AUTHORITY_(?:REVOKED|PAUSED) '+p.code+'(?:\\b|$)').test(c.comment_text));
-  const paused=task.archived||member?.archived||/^(paused|complete|completed|closed)$/i.test(status??'');
+  const all=[...history.comments,...Object.values(history.replies).flat()];
+  const revoked=all.some(c=>new RegExp('^AUTHORITY_(?:REVOKED|PAUSED) '+p.code+'(?:\\b|$)','m').test(c.comment_text));
+  const taskStatus=typeof task.status==='string'?task.status:task.status?.status;
+  const paused=task.archived||member?.archived||[status,taskStatus].some(v=>/^(paused|complete|completed|closed)$/i.test(v??''));
   return {comment_id:p.authority,present,registry_present:!!member,paused_or_closed:!!paused,explicit_revocation_marker:revoked,
-    admitted:present&&!!member&&!paused&&!revoked,
-    limitation:'Read all returned comments for free-text Phil revocation/Paused instructions. Structural admission never grants new business actions.'};
+    admitted:present===true&&!!member&&!paused&&!revoked,report_write_allowlisted:!!PROJECTS[id],
+    limitation:p.authority?'Read all returned comments for free-text Phil revocation/Paused instructions. Structural admission never grants new business actions.':'Exact original authority receipt ID not yet pinned; read full current mandate/history and verify manually. No structural admission or report write.'};
 }
 async function target(api,ref) {
   keys(ref,['kind','task_id'],['kind']);
@@ -207,11 +230,13 @@ export async function executeClickUp(input,env,sql,fetcher=fetch,clock=Date.now)
       result={scope:input.scope,heartbeat:{task:hbTask,...hb}};
       if(input.scope==='portfolio') {
         const entries=await registry(api);const projects=[];
-        for(const id of Object.keys(PROJECTS)) {const task=await readTask(api,id),history=await readComments(api,id);projects.push({task,...history,authority:authority(id,task,history,entries)});}
-        result={...result,registry:entries,panel:await target(api,{kind:'panel'}),portfolio:await target(api,{kind:'portfolio'}),projects};
+        for(const id of Object.keys(SUPERVISED_READ_PROJECTS)) {const task=await readTask(api,id),history=await readComments(api,id);projects.push({task,...history,authority:authority(id,task,history,entries)});}
+        const uncovered=entries.tasks.filter(t=>!Object.hasOwn(SUPERVISED_READ_PROJECTS,t.id)&&!t.archived&&!/^(paused|complete|completed|closed)$/i.test(typeof t.status==='string'?t.status:t.status?.status??'')).map(t=>t.id);
+        const coverage={read_allowlisted:Object.keys(SUPERVISED_READ_PROJECTS),uncovered_active_registry_ids:uncovered,all_active_registry_covered:uncovered.length===0};
+        result={...result,registry:entries,panel:await target(api,{kind:'panel'}),portfolio:await target(api,{kind:'portfolio'}),projects,coverage};
         if(input.include_related) {result.related=[];for(const id of ['14ym01v0mg7','14ym01uz18n','14ym01uz18q','14ym01ukupm'])result.related.push({task:await readTask(api,id),...await readComments(api,id)});}
       }
-      result={...result,complete:true,read_only:true,write_performed:false};
+      result={...result,complete:result.coverage?.all_active_registry_covered??true,read_only:true,write_performed:false};
     } else if(input.action==='task') {
       keys(input,['action','task_id'],['action','task_id']);result={task:await readTask(api,input.task_id),...await readComments(api,input.task_id),read_only:true,write_performed:false};
     } else if(input.action==='read_report') {

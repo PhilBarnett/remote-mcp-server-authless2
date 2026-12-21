@@ -25,6 +25,8 @@ const options={workers:[{
       assert.equal(request.method,'GET');return Response.json({id:'8cq1kxu-436',content:panel});
     }
     assert.equal(request.method,'GET');
+    if(url.pathname==='/api/v2/task/14ym01v2a7x')return Response.json({id:'14ym01v2a7x',name:'Staff',list:{id:'1300310000015173'},description:'Original Staff task',custom_fields:[{id:'967a443c-8816-41ce-8656-7e31f6886c8b',value:'https://chatgpt.com/c/test-fixture'}]});
+    if(url.pathname==='/api/v2/task/14ym01v2a7x/comment')return Response.json({comments:[{id:'1300310000815229',date:'100',reply_count:0,comment_text:'Read-only baseline\nAUTHORITY_GRANTED STAFFOPS-04 — 13 December 2026, Sydney'}]});
     if(url.pathname==='/api/v2/task/14ym01uz1g4')return Response.json({id:'14ym01uz1g4',name:'Stage5',list:{id:'source-home'},description:'Original task'});
     assert.equal(url.pathname,'/api/v2/task/14ym01uz1g4/comment');
     return Response.json({comments:[{id:'1300310000703845',date:'100',reply_count:0,comment_text:'HEARTBEAT BM-COORDINATOR-STAGING\n{}'}]});
@@ -51,5 +53,14 @@ try {
   acknowledgementStatus=503;assert.equal((await call(input)).condition,'api_http_503');
   const reconciled=await call(input);assert.equal(reconciled.verified,true);assert.equal(reconciled.write_performed,false);assert.equal(reconciled.api_requests,1);
   assert.equal((await call(input)).reused,true);assert.equal(trace.filter(t=>t.method==='PUT').length,2);
+  const beforeStaff=trace.length;
+  const staff=await call({action:'task',task_id:'14ym01v2a7x'});
+  assert.equal(staff.complete,true);assert.equal(staff.api_requests,2);
+  assert.equal(staff.task.home_list_id,'1300310000015173');
+  assert.equal(staff.task.working_chat.value,'https://chatgpt.com/c/test-fixture');
+  assert.equal(staff.comments[0].id,'1300310000815229');
+  assert.equal((await call({action:'evidence',task_id:'14ym01v2a7x',request_id:'deny-staff-write',comment_text:'must not write',confirmation:'CONFIRM CLICKUP COORDINATOR REPORT'})).condition,'report_task_not_allowlisted');
+  assert.equal(trace.length,beforeStaff+2);
+  console.log('PASS: fixed Staff task read through native transport; writes denied');
   console.log('PASS: private Worker RPC → Durable Object SQLite; scoped reads; empty-ack/escaped reporting independently verified; reserved write reconciled without replay; public fetch404; unrelated target denied.');
 } finally {await mf.dispose();}

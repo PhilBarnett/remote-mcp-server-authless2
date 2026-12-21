@@ -20,7 +20,7 @@ write. The existing supervisor and independent outage watch keep their schedules
 The private service holds the existing ClickUp read/projection credentials. They
 never appear in responses, logs or the MCP Worker. Every upstream destination is
 fixed to `https://api.clickup.com`; redirects and arbitrary URLs are refused.
-Reads cover the three admitted originals, their two Premium workstreams, the
+Reads cover eight explicitly admitted originals, their two Premium workstreams, the
 linked-width regression, the completed panel build, the portfolio, the fixed
 control page and Stage5 heartbeat. A portfolio snapshot reads current full
 paginated comments/replies, checks authority-comment presence, original homes and
@@ -28,9 +28,15 @@ registry membership with `include_timl=true`. Free-text revocations still requir
 the supervising agent's review; structural admission is not business permission.
 
 `snapshot` with scope `heartbeat` reads only Stage5 task/comments. Scope `portfolio`
-also reads all three originals, the panel and registry. `include_related=true`
+also reads all eight originals, the panel and registry. `include_related=true`
 adds baseline build/workstream records; ordinary cycles need not repeat it.
 `task` retrieves one allowlisted task with its full comment history.
+The five added originals are read-only via this adapter: its existing three-task
+report/evidence write allowlist is unchanged. Return only the specific Working
+Chat custom field; an absent value or description truncation marker is not a
+verified field/header. Unknown active registry entries stay unfetched and mark
+coverage incomplete. Exact pinned authority markers may follow a plain-English
+header; inspect all actual comments/replies for owner authority or revocation.
 
 `read_report` retrieves only the selected allowlisted panel, portfolio text or
 original description in one GET. It explicitly does not verify authority or
@@ -41,9 +47,10 @@ an independent upstream GET readback: do not repeat a full portfolio snapshot
 merely to verify it again. Evidence posting reuses its fresh authority history
 for marker checks, then independently reads the history back after POST.
 
-With the current three-project pagination, a routine unchanged check costs15
-requests for the full snapshot plus1 for preview and3 for panel apply/readback:
-19 standard API requests. Additional business work, changed-authority checks,
+The former three-project routine cost 15 snapshot requests plus four reporting
+requests. Current-sized eight-project history mock needs 55 GETs before reporting;
+actual pagination, replies and heartbeat can vary. Never exceed the existing 60/min
+cap; a budget failure must be reported incomplete, with current targeted fallback. Additional business work, changed-authority checks,
 pagination growth and unresolved writes can legitimately add requests. Counts
 are not quotas that justify skipping evidence. No cadence change is required.
 

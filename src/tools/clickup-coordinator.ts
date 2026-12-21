@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-const taskId = z.enum(["14ym01uvycx", "14ym01ujz0n", "14ym01uz18p", "14ym01uz18n", "14ym01uz18q", "14ym01ukupm", "14ym01v0mg7", "14ym01uz1g4"]);
+const taskId = z.enum(["14ym01uvycx", "14ym01ujz0n", "14ym01uz18p", "14ym01uz18n", "14ym01uz18q", "14ym01ukupm", "14ym01v0mg7", "14ym01uz1g4", "14ym01v2a7x", "14ym01ure5x", "14ym01ukufq", "14ym01uedtu", "14ym01urjt9"]);
 const originalId = z.enum(["14ym01uvycx", "14ym01ujz0n", "14ym01uz18p"]);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const requestId = z.string().regex(/^[A-Za-z0-9_-]{8,100}$/);

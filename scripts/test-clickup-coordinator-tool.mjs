@@ -38,3 +38,16 @@ test('complete or blocked API results retain their exact evidence rather than in
   assert.deepEqual(await runClickUpCoordinator({action:'snapshot',scope:'heartbeat'},env),result);
   assert.deepEqual(requests,[{action:'snapshot',scope:'portfolio'},{action:'snapshot',scope:'heartbeat'}]);
 });
+
+test('newly admitted IDs are task-read only; never direct report or evidence targets',async()=>{
+  const ids=['14ym01v2a7x','14ym01ure5x','14ym01ukufq','14ym01uedtu','14ym01urjt9'];
+  const calls=[], env={CLICKUP_COORDINATOR:{execute:async r=>{calls.push(r);return {read_only:true};}}};
+  for(const id of ids){
+    const read={action:'task',task_id:id};
+    assert.deepEqual(await runClickUpCoordinator(read,env),{read_only:true});
+    await assert.rejects(runClickUpCoordinator({action:'evidence',task_id:id,comment_text:'not allowed',request_id:'deny-test',confirmation:'CONFIRM CLICKUP COORDINATOR REPORT'},env));
+    await assert.rejects(runClickUpCoordinator({action:'preview_report',resource:{kind:'task',task_id:id},expected_sha256:'0'.repeat(64),edits:[{find:'old',replace:'new'}]},env));
+    await assert.rejects(runClickUpCoordinator({action:'read_report',resource:{kind:'task',task_id:id}},env));
+  }
+  assert.deepEqual(calls,ids.map(id=>({action:'task',task_id:id})));
+});

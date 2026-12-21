@@ -1,18 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { initClickUp, executeClickUp, digest, patched, PROJECTS, PANEL, PORTFOLIO } from '../clickup-access.mjs';
+import { initClickUp, executeClickUp, digest, patched, PROJECTS, READ_ONLY_PROJECTS, PANEL, PORTFOLIO } from '../clickup-access.mjs';
 
 function fixture() {
   const db=new DatabaseSync(':memory:');
   const sql={exec(q,...args){const stmt=db.prepare(q);return stmt.columns().length?stmt.all(...args):(stmt.run(...args),[]);}};
   initClickUp(sql);
   const now=1796437200000,env={CLICKUP_READ_TOKEN:'private-read',CLICKUP_PROJECTION_TOKEN:'private-write'};
+  const READ_ALL={...PROJECTS,...READ_ONLY_PROJECTS};
   const histories={};let panel='## Current\nOld result\n## Authority and configuration audit\nKEEP USER AUDIT';
-  for(const [id,p] of Object.entries(PROJECTS))histories[id]=[{id:p.authority,date:'100',comment_text:'AUTHORITY_GRANTED '+p.code+'\nExplicit bounded grant',reply_count:0}];
+  for(const [id,p] of Object.entries(READ_ALL))histories[id]=[{id:p.authority??"staff-fixture",date:'100',comment_text:'AUTHORITY_GRANTED '+p.code+'\nExplicit bounded grant',reply_count:0}];
   const comments=[{id:'1300310000703845',date:'100',comment_text:'HEARTBEAT BM-COORDINATOR-STAGING\n{}',reply_count:0}];
   histories['14ym01uz1g4']=comments;
-  const tasks=Object.fromEntries([...Object.keys(PROJECTS),'14ym01uz1g4','14ym01v0mg7','14ym01uz18n','14ym01uz18q','14ym01ukupm'].map(id=>[id,{id,name:id,list:{id:PROJECTS[id]?.home??'unrelated-home'},markdown_description:'## Summary\nOld result\n## Authority and finish line\nKEEP HISTORY',status:{status:'in progress'}}]));
+  const tasks=Object.fromEntries([...Object.keys(READ_ALL),'14ym01uz1g4','14ym01v0mg7','14ym01uz18n','14ym01uz18q','14ym01ukupm'].map(id=>[id,{id,name:id,list:{id:READ_ALL[id]?.home??'unrelated-home'},markdown_description:'## Summary\nOld result\n## Authority and finish line\nKEEP HISTORY',status:{status:'in progress'}}]));
   const trace=[]; let mutationFailure=null,override=null,missingMember=false;
   async function fetcher(url,init){
     const u=new URL(url);trace.push({url,method:init.method,body:init.body});
@@ -25,7 +26,7 @@ function fixture() {
     if(u.pathname==='/api/v2/list/'+PORTFOLIO)return Response.json({id:PORTFOLIO,content:'Current\nOld result\nPREVIOUS CHECKS / AUDIT — retained:\nKEEP HISTORY'});
     if(u.pathname==='/api/v2/list/'+PORTFOLIO+'/task'){
       assert.equal(u.searchParams.get('include_timl'),'true');assert.equal(u.searchParams.get('include_closed'),'true');
-      return Response.json({tasks:Object.keys(PROJECTS).filter(id=>!missingMember||id!=='14ym01uz18p').map(id=>tasks[id])});
+      return Response.json({tasks:Object.keys(READ_ALL).filter(id=>!missingMember||id!=='14ym01uz18p').map(id=>tasks[id])});
     }
     const cp=/^\/api\/v2\/task\/([^/]+)\/comment$/.exec(u.pathname);
     if(cp){const id=cp[1];histories[id]??=[];if(init.method==='POST'){
@@ -66,7 +67,7 @@ test('evidence reuses the same fresh authority history before POST and independe
 test('portfolio reads complete descriptions, old-page authority and threaded comments with one scoped call',async()=>{
   const f=fixture();for(let n=1;n<=30;n++)f.histories['14ym01uvycx'].unshift({id:String(n),date:String(n+100),comment_text:'Evidence '+n,reply_count:n===1?1:0});
   const r=await f.run({action:'snapshot',scope:'portfolio',include_related:true});
-  assert.equal(r.complete,true);assert.equal(r.write_performed,false);assert.equal(r.projects.length,3);
+  assert.equal(r.complete,true);assert.equal(r.write_performed,false);assert.equal(r.projects.length,8);
   const meta=r.projects.find(p=>p.task.id==='14ym01uvycx');assert.equal(meta.comments.length,31);assert.equal(meta.replies['1'][0].comment_text,'Full threaded evidence');assert.equal(meta.authority.admitted,true);
   assert.equal(r.related.length,4);assert.ok(f.trace.every(c=>c.method==='GET'));
 });
@@ -217,4 +218,82 @@ test('entire earlier panel snapshot is protected and legacy reservations keep ex
   assert.equal((await f.run(input)).condition,'uncertain_report_requires_reconciliation');
   f.panel=f.panel.replace('api\\_report','api_report');assert.equal((await f.run(input)).verified,true);
   assert.ok(f.trace.every(c=>c.method==='GET'));
+});
+
+test('eight original coverage is narrow read-only; all five pinned receipts including Staff may be after header',async()=>{
+  const f=fixture(), ids=Object.keys(READ_ONLY_PROJECTS);
+  f.histories['14ym01v2a7x'][0].comment_text='Read-only baseline started.\n\nAUTHORITY_GRANTED STAFFOPS-04 — 13 December 2026, Sydney\nBounded owner mandate';
+  f.histories['14ym01uedtu'][0].comment_text='NEXT ACTION — Work: check\n\nAUTHORITY_GRANTED CURTAINS-07\nExact bounded grant';
+  f.tasks['14ym01uedtu'].markdown_description='Original text\n\\[truncated\\]';
+  f.tasks['14ym01uedtu'].custom_fields=[{id:'967a443c-8816-41ce-8656-7e31f6886c8b',value:'https://chatgpt.com/c/fixture'},{id:'not-allowed',value:'secret-fixture'}];
+  const r=await f.run({action:'snapshot',scope:'portfolio'});
+  assert.equal(r.complete,true); assert.equal(r.projects.length,8); assert.equal(r.coverage.all_active_registry_covered,true);
+  for(const id of ids) {
+    const p=r.projects.find(x=>x.task_id===id);assert.ok(p);assert.equal(p.authority.report_write_allowlisted,false);
+    assert.equal(p.authority.admitted,true);assert.equal(p.task.home_list_id,READ_ONLY_PROJECTS[id].home);
+  }
+  const staff=r.projects.find(x=>x.task_id==='14ym01v2a7x');assert.equal(staff.authority.present,true);assert.equal(staff.authority.comment_id,'1300310000815229');
+  const curtains=r.projects.find(x=>x.task_id==='14ym01uedtu');assert.equal(curtains.task.description_truncated_marker,true);
+  assert.equal(curtains.task.working_chat.value,'https://chatgpt.com/c/fixture');
+  assert.ok(!JSON.stringify(r).includes('secret-fixture'));
+  assert.ok(f.trace.every(t=>t.method==='GET'));
+  for(const id of ids) {
+    const g=fixture();const t=await g.run({action:'task',task_id:id});assert.equal(t.complete,true);
+    const before=g.trace.length;
+    const w=await g.run({action:'evidence',task_id:id,request_id:'blocked_test_1',confirmation:confirm,comment_text:'must not write'});
+    assert.equal(w.condition,'report_task_not_allowlisted');
+    const p=await g.run({action:'preview_report',resource:{kind:'task',task_id:id},expected_sha256:'0'.repeat(64),edits});
+    assert.equal(p.condition,'report_task_not_allowlisted');assert.equal(g.trace.length,before);
+  }
+});
+test('unknown active entry is never fetched and prevents claiming complete coverage',async()=>{
+  const f=fixture();
+  f.override=(u,i)=>u.pathname==='/api/v2/list/'+PORTFOLIO+'/task'?Response.json({tasks:[...Object.keys({...PROJECTS,...READ_ONLY_PROJECTS}).map(id=>f.tasks[id]),{id:'unapproved9',status:{status:'in progress'}}]}):null;
+  const r=await f.run({action:'snapshot',scope:'portfolio'});
+  assert.equal(r.complete,false);assert.deepEqual(r.coverage.uncovered_active_registry_ids,['unapproved9']);
+  assert.ok(!f.trace.some(t=>t.url.includes('unapproved9')));
+  const p=await f.run({action:'task',task_id:'unapproved9'});assert.equal(p.condition,'task_not_allowlisted');
+});
+test('receipt removal, wrong marker and threaded revocation cannot admit',async()=>{
+  const f=fixture(),id='14ym01urjt9';
+  f.histories[id][0].comment_text='AUTHORITY_GRANTED FACTORY-080 invalid suffix';
+  let r=await f.run({action:'snapshot',scope:'portfolio'});
+  assert.equal(r.projects.find(x=>x.task_id===id).authority.admitted,false);
+  const g=fixture();g.histories[id][0].comment_text='NEXT ACTION\nAUTHORITY_GRANTED FACTORY-08';
+  g.histories[id].unshift({id:'1',date:'200',comment_text:'Owner response',reply_count:1});
+  g.override=(u,i)=>u.pathname==='/api/v2/comment/1/reply'?Response.json({comments:[{id:'7',date:'201',comment_text:'AUTHORITY_REVOKED FACTORY-08',reply_count:0}]}):null;
+  r=await g.run({action:'snapshot',scope:'portfolio'});assert.equal(r.projects.find(x=>x.task_id===id).authority.admitted,false);
+  assert.equal(r.projects.find(x=>x.task_id===id).authority.explicit_revocation_marker,true);
+  const h=fixture();h.tasks[id].list.id='wrong-home';assert.equal((await h.run({action:'task',task_id:id})).condition,'original_home_mismatch');
+});
+test('current-sized full history model fits unchanged 60 request cap, no skipped replies',async()=>{
+ const f=fixture(), counts={'14ym01uvycx':39,'14ym01ujz0n':80,'14ym01uz18p':53,'14ym01v2a7x':161,'14ym01ure5x':9,'14ym01ukufq':17,'14ym01uedtu':55,'14ym01urjt9':24};
+ const threadSizes=new Map();let n=0;
+ for(const [id,count] of Object.entries(counts)) {
+   for(let j=1;j<count;j++) f.histories[id].unshift({id:String(8000000+(++n)),date:String(100+n),comment_text:'Fixture history '+j,reply_count:0});
+ }
+ for(const [id,groups] of Object.entries({'14ym01uvycx':[1],'14ym01uedtu':[1,1,1],'14ym01v2a7x':[1,1,1,1,2,1,5,1,1,1,2,4,1,1,1,1]})) {
+   groups.forEach((size,j)=>{const c=f.histories[id][j];c.reply_count=size;threadSizes.set(c.id,size);});
+ }
+ f.override=(u,i)=>{const m=/^\/api\/v2\/comment\/([^/]+)\/reply$/.exec(u.pathname);if(!m)return null;
+  return Response.json({comments:Array.from({length:threadSizes.get(m[1])},(_,j)=>({id:m[1]+'-'+j,date:String(500+j),comment_text:'Fixture threaded evidence',reply_count:0}))});
+ };
+ const r=await f.run({action:'snapshot',scope:'portfolio'});assert.equal(r.complete,true);
+ assert.equal(r.projects.length,8);assert.equal(r.projects.reduce((n,p)=>n+p.comments.length,0),438);
+ assert.equal(r.projects.reduce((n,p)=>n+Object.values(p.replies).flat().length,0),29);
+ assert.ok(r.api_requests<=60);assert.ok(f.trace.every(x=>x.method==='GET'));
+ console.log('CURRENT-SIZED MODEL REQUESTS='+r.api_requests);
+});
+
+test('Staff authority requires the exact historical receipt and is denied on revocation/closure',async()=>{
+ const id='14ym01v2a7x', f=fixture();
+ f.histories[id][0].id='counterfeit-receipt';
+ const a=await f.run({action:'snapshot',scope:'portfolio'});assert.equal(a.projects.find(x=>x.task_id===id).authority.admitted,false);
+ const g=fixture();g.histories[id][0].comment_text='Read-only baseline\n\nAUTHORITY_GRANTED STAFFOPS-04 — 13 December 2026, Sydney';
+ g.histories[id].unshift({id:'1',date:'200',comment_text:'Owner response',reply_count:1});
+ g.override=(u,i)=>u.pathname==='/api/v2/comment/1/reply'?Response.json({comments:[{id:'7',date:'201',comment_text:'AUTHORITY_PAUSED STAFFOPS-04',reply_count:0}]}):null;
+ const b=await g.run({action:'snapshot',scope:'portfolio'});assert.equal(b.projects.find(x=>x.task_id===id).authority.admitted,false);
+ assert.equal(b.projects.find(x=>x.task_id===id).authority.explicit_revocation_marker,true);
+ const h=fixture();h.tasks[id].status={status:'closed'};
+ const c=await h.run({action:'snapshot',scope:'portfolio'});assert.equal(c.projects.find(x=>x.task_id===id).authority.admitted,false);
 });
