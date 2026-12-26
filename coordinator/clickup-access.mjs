@@ -7,7 +7,18 @@ export const PROJECTS = Object.freeze({
   '14ym01ujz0n': {code:'TOTALBLOCK-02', authority:'1300310000741656', home:'1300310000004493'},
   '14ym01uz18p': {code:'PREMIUM-03', authority:'1300310000749895', home:'1300310000007606'},
 });
-const READ_TASKS = new Set([...Object.keys(PROJECTS),'14ym01uz18n','14ym01uz18q','14ym01ukupm','14ym01v0mg7','14ym01uz1g4']);
+// Five owner-admitted originals, read coverage only. Existing REPORT write allowlist
+// remains PROJECTS; no added write, live business, credential, or deployment scope.
+export const READ_ONLY_PROJECTS = Object.freeze({
+  '14ym01v2a7x': {code:'STAFFOPS-04', authority:'1300310000815229', home:'1300310000015173'},
+  '14ym01ure5x': {code:'PARTS-05', authority:'1300310000842805', home:'1300310000010584'},
+  '14ym01ukufq': {code:'EQUINOX-06', authority:'1300310000842875', home:'1300310000008241'},
+  '14ym01uedtu': {code:'CURTAINS-07', authority:'1300310000843026', home:'1300310000003740'},
+  '14ym01urjt9': {code:'FACTORY-08', authority:'1300310000843032', home:'1300310000010612'},
+});
+const SUPERVISED_READ_PROJECTS = Object.freeze({...PROJECTS,...READ_ONLY_PROJECTS});
+const WORKING_CHAT_FIELD = '967a443c-8816-41ce-8656-7e31f6886c8b';
+const READ_TASKS = new Set([...Object.keys(SUPERVISED_READ_PROJECTS),'14ym01uz18n','14ym01uz18q','14ym01ukupm','14ym01v0mg7','14ym01uz1g4']);
 const CONFIRM = 'CONFIRM CLICKUP COORDINATOR REPORT';
 const MAX_BYTES = 1_500_000;
 const encoder = new TextEncoder();
@@ -42,7 +53,7 @@ function makeApi(env,sql,fetcher,clock) {
   let requests=0,sourceDate=null;
   return {
     get requests(){return requests;}, get sourceDate(){return sourceDate;},
-    async call(path,method='GET',body) {
+    async call(path,method='GET',body,{acknowledgementOnly=false}={}) {
       if(!path.startsWith('/api/v2/')&&!path.startsWith('/api/v3/')) fail('invalid_api_path');
       const token=method==='GET'?env.CLICKUP_READ_TOKEN:env.CLICKUP_PROJECTION_TOKEN;
       if(!token) fail(method==='GET'?'read_credential_unavailable':'report_credential_unavailable');
@@ -61,6 +72,9 @@ function makeApi(env,sql,fetcher,clock) {
       }
       if(!response.ok) fail('api_http_'+response.status);
       const date=response.headers.get('Date'); if(date&&Number.isFinite(Date.parse(date))) sourceDate=new Date(date).toISOString();
+      // Mutation bodies are acknowledgements, never evidence of persisted content.
+      // ClickUp can return an empty/non-JSON success; the caller must GET readback.
+      if(acknowledgementOnly&&method!=='GET') return null;
       const raw=await response.text(); if(encoder.encode(raw).length>MAX_BYTES) fail('api_response_too_large');
       try { return JSON.parse(raw); } catch { fail('api_invalid_json'); }
     }
@@ -68,11 +82,16 @@ function makeApi(env,sql,fetcher,clock) {
 }
 function taskShape(task,id) {
   if(!object(task)||String(task.id)!==id||typeof task.name!=='string'||!object(task.list)||!task.list.id) fail('task_identity_unverified');
-  const home=PROJECTS[id]?.home;
+  const home=SUPERVISED_READ_PROJECTS[id]?.home;
   if(home&&String(task.list.id)!==home) fail('original_home_mismatch');
   const description=task.markdown_description??task.description;
   if(typeof description!=='string') fail('task_description_unavailable');
-  return {id,name:task.name,description,status:task.status,archived:task.archived===true,home_list_id:String(task.list.id),date_updated:task.date_updated??null,url:'https://app.clickup.com/t/'+id};
+  // Return only the specific project URL field, not arbitrary other custom fields.
+  const field=Object.hasOwn(SUPERVISED_READ_PROJECTS,id)&&Array.isArray(task.custom_fields)?task.custom_fields.find(f=>f.id===WORKING_CHAT_FIELD):null;
+  const working_chat={field_id:WORKING_CHAT_FIELD,field_returned:!!field,
+    value:typeof field?.value==='string'?field.value:null};
+  const description_truncated_marker=/\\?\[truncated\\?\]\s*$/i.test(description);
+  return {id,name:task.name,description,description_truncated_marker,working_chat,status:task.status,archived:task.archived===true,home_list_id:String(task.list.id),date_updated:task.date_updated??null,url:'https://app.clickup.com/t/'+id};
 }
 async function readTask(api,id) {
   if(!READ_TASKS.has(id)) fail('task_not_allowlisted');
@@ -122,16 +141,23 @@ async function registry(api) {
   fail('registry_page_budget_exhausted');
 }
 function authority(id,task,history,entries) {
-  const p=PROJECTS[id]; const comment=history.comments.find(c=>c.id===p.authority);
+  const p=SUPERVISED_READ_PROJECTS[id];
+  const comment=p.authority?history.comments.find(c=>c.id===p.authority):null;
   const marker='AUTHORITY_GRANTED '+p.code;
-  const present=!!comment&&comment.comment_text.split('\n',1)[0].startsWith(marker);
+  // For the newer records the explicit authority marker may follow NEXT ACTION.
+  // Match only the pinned receipt ID and a complete marker line, never an arbitrary comment.
+  const markerLine=line=>line===marker||line.startsWith(marker+' —');
+  const lines=comment?.comment_text.split(/\r?\n/)??[];
+  const present=p.authority?!!comment&&(PROJECTS[id]?markerLine(lines[0]):lines.some(markerLine)):null;
   const member=entries.tasks.find(t=>t.id===id);
   const status=typeof member?.status==='string'?member.status:member?.status?.status;
-  const revoked=history.comments.some(c=>new RegExp('^AUTHORITY_(?:REVOKED|PAUSED) '+p.code+'(?:\\b|$)').test(c.comment_text));
-  const paused=task.archived||member?.archived||/^(paused|complete|completed|closed)$/i.test(status??'');
+  const all=[...history.comments,...Object.values(history.replies).flat()];
+  const revoked=all.some(c=>new RegExp('^AUTHORITY_(?:REVOKED|PAUSED) '+p.code+'(?:\\b|$)','m').test(c.comment_text));
+  const taskStatus=typeof task.status==='string'?task.status:task.status?.status;
+  const paused=task.archived||member?.archived||[status,taskStatus].some(v=>/^(paused|complete|completed|closed)$/i.test(v??''));
   return {comment_id:p.authority,present,registry_present:!!member,paused_or_closed:!!paused,explicit_revocation_marker:revoked,
-    admitted:present&&!!member&&!paused&&!revoked,
-    limitation:'Read all returned comments for free-text Phil revocation/Paused instructions. Structural admission never grants new business actions.'};
+    admitted:present===true&&!!member&&!paused&&!revoked,report_write_allowlisted:!!PROJECTS[id],
+    limitation:p.authority?'Read all returned comments for free-text Phil revocation/Paused instructions. Structural admission never grants new business actions.':'Exact original authority receipt ID not yet pinned; read full current mandate/history and verify manually. No structural admission or report write.'};
 }
 async function target(api,ref) {
   keys(ref,['kind','task_id'],['kind']);
@@ -141,13 +167,42 @@ async function target(api,ref) {
   if(ref.kind==='portfolio') {const r=await api.call('/api/v2/list/'+PORTFOLIO);if(String(r?.id)!==PORTFOLIO||typeof r?.content!=='string')fail('list_identity_mismatch');return {text:r.content,sha256:await digest(r.content),path:'/api/v2/list/'+PORTFOLIO,bodyKey:'content'};}
   fail('invalid_target');
 }
-export function patched(before,ref,edits) {
-  if(!Array.isArray(edits)||!edits.length||edits.length>8) fail('invalid_patch');
+function reportBoundary(before,ref) {
   // Exact fragments in current summaries only. The original audit/evidence tail
   // is never replaceable by this reporting capability.
-  const boundaries=ref.kind==='panel'?['## Authority and configuration audit']:ref.kind==='portfolio'?['PREVIOUS CHECKS / AUDIT — retained:']:['## Authority and finish line','## Acceptance and authority','## Commissioning acceptance and authority'];
+  const boundaries=ref.kind==='panel'?['## Earlier control panel snapshot','## Authority and configuration audit']:ref.kind==='portfolio'?['PREVIOUS CHECKS / AUDIT — retained:']:['## Authority and finish line','## Acceptance and authority','## Commissioning acceptance and authority'];
   const boundary=boundaries.map(b=>before.indexOf(b)).filter(i=>i>=0).sort((a,b)=>a-b)[0];
   if(boundary===undefined) fail('report_boundary_unavailable');
+  return boundary;
+}
+async function readbackDigest(value,ref) {
+  const boundary=reportBoundary(value,ref);
+  // Only a single escaped underscore BETWEEN ASCII letters/digits is equivalent:
+  // CommonMark treats these intraword underscores literally. Never normalise
+  // emphasis, links, code, whitespace, double backslashes or the protected tail.
+  let fence=null;
+  const prefix=value.slice(0,boundary).split('\n').map(line=>{
+    const marker=/^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if(marker) {
+      if(!fence)fence=marker;
+      else if(marker[0]===fence[0]&&marker.length>=fence.length&&/^ {0,3}(?:`+|~+)\s*$/.test(line))fence=null;
+      return line;
+    }
+    // Conservatively leave entire code/link/HTML/URL-bearing lines exact.
+    if(fence||/^(?: {4}|\t)/.test(line)||/[`\[\]<>]/.test(line)||/(?:https?:\/\/|www\.)/i.test(line))return line;
+    return line.replace(/(?<=[A-Za-z0-9])\\_(?=[A-Za-z0-9])/g,'_');
+  }).join('\n');
+  return digest(prefix+value.slice(boundary));
+}
+async function reportMatches(readback,plan) {
+  if(readback.sha256===plan.after_sha256) return true;
+  // Old plans did not retain this fingerprint; fail closed for those reservations.
+  return !!plan.after_readback_sha256 &&
+    await readbackDigest(readback.text,plan.resource)===plan.after_readback_sha256;
+}
+export function patched(before,ref,edits) {
+  if(!Array.isArray(edits)||!edits.length||edits.length>8) fail('invalid_patch');
+  const boundary=reportBoundary(before,ref);
   let prefix=before.slice(0,boundary);const tail=before.slice(boundary);
   for(const edit of edits) {
     keys(edit,['find','replace'],['find','replace']);text(edit.find,10000);text(edit.replace,16000);
@@ -160,6 +215,7 @@ const requestId=id=>{if(typeof id!=='string'||!/^[A-Za-z0-9_-]{8,100}$/.test(id)
 async function admittedForReport(api,id) {
   const t=await readTask(api,id),h=await readComments(api,id),r=await registry(api);
   if(!authority(id,t,h,r).admitted) fail('current_project_authority_unverified');
+  return h;
 }
 export async function executeClickUp(input,env,sql,fetcher=fetch,clock=Date.now) {
   const api=makeApi(env,sql,fetcher,clock); const checkedAt=new Date(clock()).toISOString();
@@ -174,42 +230,53 @@ export async function executeClickUp(input,env,sql,fetcher=fetch,clock=Date.now)
       result={scope:input.scope,heartbeat:{task:hbTask,...hb}};
       if(input.scope==='portfolio') {
         const entries=await registry(api);const projects=[];
-        for(const id of Object.keys(PROJECTS)) {const task=await readTask(api,id),history=await readComments(api,id);projects.push({task,...history,authority:authority(id,task,history,entries)});}
-        result={...result,registry:entries,panel:await target(api,{kind:'panel'}),portfolio:await target(api,{kind:'portfolio'}),projects};
+        for(const id of Object.keys(SUPERVISED_READ_PROJECTS)) {const task=await readTask(api,id),history=await readComments(api,id);projects.push({task,...history,authority:authority(id,task,history,entries)});}
+        const uncovered=entries.tasks.filter(t=>!Object.hasOwn(SUPERVISED_READ_PROJECTS,t.id)&&!t.archived&&!/^(paused|complete|completed|closed)$/i.test(typeof t.status==='string'?t.status:t.status?.status??'')).map(t=>t.id);
+        const coverage={read_allowlisted:Object.keys(SUPERVISED_READ_PROJECTS),uncovered_active_registry_ids:uncovered,all_active_registry_covered:uncovered.length===0};
+        result={...result,registry:entries,panel:await target(api,{kind:'panel'}),portfolio:await target(api,{kind:'portfolio'}),projects,coverage};
         if(input.include_related) {result.related=[];for(const id of ['14ym01v0mg7','14ym01uz18n','14ym01uz18q','14ym01ukupm'])result.related.push({task:await readTask(api,id),...await readComments(api,id)});}
       }
-      result={...result,complete:true,read_only:true,write_performed:false};
+      result={...result,complete:result.coverage?.all_active_registry_covered??true,read_only:true,write_performed:false};
     } else if(input.action==='task') {
       keys(input,['action','task_id'],['action','task_id']);result={task:await readTask(api,input.task_id),...await readComments(api,input.task_id),read_only:true,write_performed:false};
+    } else if(input.action==='read_report') {
+      keys(input,['action','resource'],['action','resource']);
+      result={resource:input.resource,...await target(api,input.resource),read_only:true,write_performed:false,
+        evidence_scope:'report_content_only',authority_verified:false};
     } else if(input.action==='preview_report') {
       keys(input,['action','resource','expected_sha256','edits'],['action','resource','expected_sha256','edits']);
       const t=await target(api,input.resource);if(t.sha256!==input.expected_sha256)fail('report_source_changed');
       const after=patched(t.text,input.resource,input.edits);
-      const plan={resource:input.resource,before_sha256:t.sha256,after_sha256:await digest(after),edits:input.edits};
+      const plan={resource:input.resource,before_sha256:t.sha256,after_sha256:await digest(after),after_readback_sha256:await readbackDigest(after,input.resource),edits:input.edits};
       const hash=await digest(JSON.stringify(plan));sql.exec('INSERT INTO clickup_access_plans VALUES (?,?,?) ON CONFLICT(id) DO NOTHING',hash,JSON.stringify(plan),clock());
       result={state:'preview',plan_sha256:hash,...plan,changed:after!==t.text,write_performed:false};
     } else if(input.action==='apply_report') {
       keys(input,['action','plan_sha256','request_id','confirmation'],['action','plan_sha256','request_id','confirmation']);
       if(input.confirmation!==CONFIRM)fail('confirmation_required');requestId(input.request_id);
       const stored=[...sql.exec('SELECT * FROM clickup_access_plans WHERE id=?',String(input.plan_sha256))][0];
-      if(!stored||clock()-stored.created>3600000)fail('report_plan_expired_or_missing');
+      if(!stored)fail('report_plan_expired_or_missing');
       const plan=JSON.parse(stored.payload),hash=await digest(JSON.stringify(plan));if(hash!==input.plan_sha256)fail('report_plan_conflict');
       const old=[...sql.exec('SELECT * FROM clickup_access_writes WHERE id=?',input.request_id)][0];
       if(old&&old.digest!==hash)fail('request_id_conflict');
       if(old?.result) return {schema:1,source:'clickup_standard_api',...JSON.parse(old.result),write_performed:false,reused:true,checkedAt,api_requests:api.requests};
+      // Expiry forbids a new PUT, but cannot prevent read-only reconciliation of
+      // an already reserved write whose acknowledgement was lost.
+      if(!old&&clock()-stored.created>3600000)fail('report_plan_expired_or_missing');
       if(plan.resource.kind==='task')await admittedForReport(api,plan.resource.task_id);
       const t=await target(api,plan.resource);
-      if(old) {if(t.sha256!==plan.after_sha256)fail('uncertain_report_requires_reconciliation');}
+      if(old) {if(!await reportMatches(t,plan))fail('uncertain_report_requires_reconciliation');}
       else {
         if(t.sha256!==plan.before_sha256)fail('report_source_changed');
         const after=patched(t.text,plan.resource,plan.edits);if(await digest(after)!==plan.after_sha256)fail('report_plan_conflict');
         if(after===t.text)return {schema:1,state:'unchanged',checkedAt,write_performed:false,api_requests:api.requests};
         // Reserve BEFORE PUT. An unknown acknowledgement is only reconciled by GET.
         sql.exec('INSERT INTO clickup_access_writes VALUES (?,?,?,NULL)',input.request_id,hash,JSON.stringify(plan));
-        await api.call(t.path,'PUT',{[t.bodyKey]:after,...(plan.resource.kind==='panel'?{content_format:'text/md',content_edit_mode:'replace'}:{})});
+        await api.call(t.path,'PUT',{[t.bodyKey]:after,...(plan.resource.kind==='panel'?{content_format:'text/md',content_edit_mode:'replace'}:{})},{acknowledgementOnly:true});
       }
-      const readback=await target(api,plan.resource);if(readback.sha256!==plan.after_sha256)fail('report_readback_unverified');
-      result={state:'verified',resource:plan.resource,sha256:readback.sha256,write_performed:true,verified:true,request_id:input.request_id};
+      const readback=old?t:await target(api,plan.resource);if(!await reportMatches(readback,plan))fail('report_readback_unverified');
+      result={state:'verified',resource:plan.resource,sha256:readback.sha256,expected_sha256:plan.after_sha256,
+        readback_equivalence:readback.sha256===plan.after_sha256?'exact':'literal_inword_underscore_escaping_v1',
+        write_performed:!old,reconciled:!!old,verified:true,request_id:input.request_id};
       sql.exec('UPDATE clickup_access_writes SET result=? WHERE id=?',JSON.stringify(result),input.request_id);
     } else if(input.action==='evidence') {
       keys(input,['action','task_id','request_id','confirmation','comment_text'],['action','task_id','request_id','confirmation','comment_text']);
@@ -218,13 +285,13 @@ export async function executeClickUp(input,env,sql,fetcher=fetch,clock=Date.now)
       const hash=await digest(input.task_id+'\n'+body);const old=[...sql.exec('SELECT * FROM clickup_access_writes WHERE id=?',input.request_id)][0];
       if(old&&old.digest!==hash)fail('request_id_conflict');
       if(old?.result)return {schema:1,source:'clickup_standard_api',...JSON.parse(old.result),write_performed:false,reused:true,checkedAt,api_requests:api.requests};
-      await admittedForReport(api,input.task_id);
-      const history=await readComments(api,input.task_id);const existing=history.comments.filter(c=>c.comment_text.split('\n',1)[0]==='COORDINATOR EVIDENCE '+input.request_id);
+      const history=await admittedForReport(api,input.task_id);
+      const existing=history.comments.filter(c=>c.comment_text.split('\n',1)[0]==='COORDINATOR EVIDENCE '+input.request_id);
       if(existing.length>1||existing.some(c=>c.comment_text!==body))fail('evidence_conflict');
       if(!existing.length) {
         if(old)fail('uncertain_comment_requires_reconciliation');
         sql.exec('INSERT INTO clickup_access_writes VALUES (?,?,?,NULL)',input.request_id,hash,JSON.stringify({task_id:input.task_id,body}));
-        await api.call('/api/v2/task/'+input.task_id+'/comment','POST',{comment_text:body,notify_all:false});
+        await api.call('/api/v2/task/'+input.task_id+'/comment','POST',{comment_text:body,notify_all:false},{acknowledgementOnly:true});
       }
       const rb=(await readComments(api,input.task_id)).comments.filter(c=>c.comment_text===body);
       if(rb.length!==1)fail('comment_readback_unverified');

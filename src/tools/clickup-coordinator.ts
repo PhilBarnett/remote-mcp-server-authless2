@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-const taskId = z.enum(["14ym01uvycx", "14ym01ujz0n", "14ym01uz18p", "14ym01uz18n", "14ym01uz18q", "14ym01ukupm", "14ym01v0mg7", "14ym01uz1g4"]);
+const taskId = z.enum(["14ym01uvycx", "14ym01ujz0n", "14ym01uz18p", "14ym01uz18n", "14ym01uz18q", "14ym01ukupm", "14ym01v0mg7", "14ym01uz1g4", "14ym01v2a7x", "14ym01ure5x", "14ym01ukufq", "14ym01uedtu", "14ym01urjt9"]);
 const originalId = z.enum(["14ym01uvycx", "14ym01ujz0n", "14ym01uz18p"]);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const requestId = z.string().regex(/^[A-Za-z0-9_-]{8,100}$/);
@@ -10,6 +10,7 @@ const edits = z.array(z.object({ find: z.string().min(1).max(10000), replace: z.
 const actions = {
 	snapshot: z.object({ action: z.literal("snapshot"), scope: z.enum(["portfolio", "heartbeat"]), include_related: z.boolean().optional() }).strict(),
 	task: z.object({ action: z.literal("task"), task_id: taskId }).strict(),
+	read_report: z.object({ action: z.literal("read_report"), resource }).strict(),
 	preview_report: z.object({ action: z.literal("preview_report"), resource, expected_sha256: hash, edits }).strict(),
 	apply_report: z.object({ action: z.literal("apply_report"), plan_sha256: hash, request_id: requestId, confirmation }).strict(),
 	evidence: z.object({ action: z.literal("evidence"), task_id: originalId, request_id: requestId, confirmation, comment_text: z.string().min(1).max(24000) }).strict(),
@@ -17,7 +18,7 @@ const actions = {
 
 // One discoverable tool; action-specific parsing still rejects unrelated fields.
 export const clickupCoordinatorSchema = z.object({
-	action: z.enum(["snapshot", "task", "preview_report", "apply_report", "evidence"]),
+	action: z.enum(["snapshot", "task", "read_report", "preview_report", "apply_report", "evidence"]),
 	scope: z.enum(["portfolio", "heartbeat"]).optional(),
 	include_related: z.boolean().optional(), task_id: taskId.optional(), resource: resource.optional(),
 	expected_sha256: hash.optional(), edits: edits.optional(), plan_sha256: hash.optional(),
