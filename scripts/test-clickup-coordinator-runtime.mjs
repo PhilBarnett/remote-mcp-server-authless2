@@ -109,11 +109,10 @@ const portfolioOptions={workers:[{name:'portfolio-client',modules:true,script:pu
     if(u.pathname==='/api/v2/list/'+PORTFOLIO+'/task')return Response.json({tasks});
     if(u.pathname==='/api/v2/list/'+PORTFOLIO)return Response.json({id:PORTFOLIO,content:'Synthetic portfolio'});
     if(u.pathname==='/api/v2/task/14ym01uz1g4')return Response.json({id:'14ym01uz1g4',name:'Stage5',list:{id:'source-home'},description:'Synthetic heartbeat'});
-    if(u.pathname==='/api/v2/task/14ym01uz1g4/comment')return Response.json({comments:[{id:'1300310000703845',date:'100',reply_count:0,comment_text:'HEARTBEAT BM-COORDINATOR-STAGING\\n{}'}]});
     const t=/^\/api\/v2\/task\/([^/]+)$/.exec(u.pathname);
     if(t){const record=tasks.find(x=>x.id===t[1]);assert.ok(record,'Unexpected task');return Response.json(record);}
     const c=/^\/api\/v2\/task\/([^/]+)\/comment$/.exec(u.pathname),reply=/^\/api\/v2\/comment\/([^/]+)\/reply$/.exec(u.pathname);
-    const rows=c?history.get(c[1]):reply?replyMap.get(reply[1]):null;assert.ok(rows,'Unexpected path '+u.pathname);
+    const rows=c?(c[1]==='14ym01uz1g4'?heartbeatHistory:history.get(c[1])):reply?replyMap.get(reply[1]):null;assert.ok(rows,'Unexpected path '+u.pathname);
     const start=u.searchParams.get('start_id');const offset=start?rows.findIndex(x=>x.id===start)+1:0;
     if(start)assert.ok(offset>0);return Response.json({comments:rows.slice(offset,offset+25)});
   }}]};
