@@ -334,25 +334,26 @@ test('current-sized PR320 fixture reproduces live 51st request failure with 50-s
 });
 
 import { composePortfolioSnapshot } from '../../src/tools/portfolio-snapshot.mjs';
-function currentSize(f) {
- const counts={'14ym01uvycx':39,'14ym01ujz0n':80,'14ym01uz18p':53,'14ym01v2a7x':161,'14ym01ure5x':9,'14ym01ukufq':17,'14ym01uedtu':55,'14ym01urjt9':24};
+function currentSize(f, overrideCounts, overrideGroups) {
+ const counts=overrideCounts??{'14ym01uvycx':39,'14ym01ujz0n':80,'14ym01uz18p':53,'14ym01v2a7x':161,'14ym01ure5x':9,'14ym01ukufq':17,'14ym01uedtu':55,'14ym01urjt9':24};
  const threadSizes=new Map();let n=0;
  for(const [id,count] of Object.entries(counts))for(let j=1;j<count;j++)f.histories[id].unshift({id:String(8000000+(++n)),date:String(100+n),comment_text:'Fixture history '+j,reply_count:0});
- for(const [id,groups] of Object.entries({'14ym01uvycx':[1],'14ym01uedtu':[1,1,1],'14ym01v2a7x':[1,1,1,1,2,1,5,1,1,1,2,4,1,1,1,1]}))groups.forEach((size,j)=>{const c=f.histories[id][j];c.reply_count=size;threadSizes.set(c.id,size);});
+ for(const [id,groups] of Object.entries(overrideGroups??{'14ym01uvycx':[1],'14ym01uedtu':[1,1,1],'14ym01v2a7x':[1,1,1,1,2,1,5,1,1,1,2,4,1,1,1,1]}))groups.forEach((size,j)=>{const c=f.histories[id][j];c.reply_count=size;threadSizes.set(c.id,size);});
  let invocationStart=0;
  f.override=(u,i)=>{if(f.trace.length-invocationStart>50)throw Error('Simulated per-invocation external cap');const m=/^\/api\/v2\/comment\/([^/]+)\/reply$/.exec(u.pathname);if(!m)return null;
    return Response.json({comments:Array.from({length:threadSizes.get(m[1])},(_,j)=>({id:m[1]+'-'+j,date:String(500+j),comment_text:'Fixture threaded evidence',reply_count:0}))});
  };
  return {execute:async input=>{invocationStart=f.trace.length;return f.run(input);}};
 }
-test('bound aggregate: one logical snapshot, two private invocations and no lost authority history',async()=>{
+const composeAt=(f,service,related=false)=>composePortfolioSnapshot(service,related,()=>f.now,async ms=>f.advance(ms));
+test('bound aggregate: one logical snapshot, three private invocations and no lost authority history',async()=>{
  const f=fixture(),service=currentSize(f);
- const result=await composePortfolioSnapshot(service,false,()=>f.now);
+ const result=await composeAt(f,service);
  assert.equal(result.complete,true);assert.equal(result.projects.length,8);
  assert.equal(result.projects.reduce((n,p)=>n+p.comments.length,0),438);
  assert.equal(result.projects.reduce((n,p)=>n+Object.values(p.replies).flat().length,0),29);
  assert.equal(result.projects.every(p=>p.authority.admitted),true);
- assert.deepEqual(result.segment_requests,{core:18,extended:37});assert.equal(result.api_requests,55);
+ assert.deepEqual(result.segment_requests,{core:18,staff:24,extended:13});assert.equal(result.api_requests,55);
  assert.equal(f.trace.filter(x=>new URL(x.url).pathname==='/api/v2/list/'+PORTFOLIO+'/task').length,1);
  assert.ok(f.trace.every(x=>x.method==='GET'));
 });
@@ -369,16 +370,16 @@ test('bound aggregate rejects malformed, replayed, duplicated, incomplete or sta
   r=>({...r,projects:r.projects.map(p=>({...p,authority:{...p.authority,report_write_allowlisted:true}}))}),
  ]) {
   const f=fixture(),real=currentSize(f);
-  const result=await composePortfolioSnapshot({execute:async request=>{const r=await real.execute(request);return request.segment==='extended'?damage(r):r;}},false,()=>f.now);
+  const result=await composeAt(f,{execute:async request=>{const r=await real.execute(request);return request.segment==='extended'?damage(r):r;}});
   assert.equal(result.complete,false);assert.equal(result.state,'blocked');assert.equal(result.projects,undefined);assert.equal(result.registry,undefined);
   assert.ok(f.trace.every(x=>x.method==='GET'));
  }
 });
-test('bound aggregate retains exact rate/cooldown condition and count if second segment blocks',async()=>{
+test('bound aggregate retains exact rate/cooldown condition and count if third segment blocks',async()=>{
  const f=fixture(),real=currentSize(f);
  let calls=0;
- const r=await composePortfolioSnapshot({execute:async request=>{calls++;return request.segment==='extended'?{state:'blocked',condition:'api_rate_limited',retry_after_seconds:92,api_requests:3}:real.execute(request);}},false,()=>f.now);
- assert.equal(calls,2);assert.equal(r.complete,false);assert.equal(r.retry_after_seconds,92);assert.equal(r.condition,'api_rate_limited');assert.equal(r.api_requests,21);assert.equal(r.projects,undefined);
+ const r=await composeAt(f,{execute:async request=>{calls++;return request.segment==='extended'?{state:'blocked',condition:'api_rate_limited',retry_after_seconds:92,api_requests:3}:real.execute(request);}});
+ assert.equal(calls,3);assert.equal(r.complete,false);assert.equal(r.retry_after_seconds,92);assert.equal(r.condition,'api_rate_limited');assert.equal(r.api_requests,45);assert.equal(r.projects,undefined);
 });
 test('private extended segment refuses tampered registry without API requests',async()=>{
  const f=fixture(),id=crypto.randomUUID();
@@ -390,7 +391,7 @@ test('bounded private segment stops before external request 46 without returning
  const f=fixture();
  for(let i=0;i<46;i++)f.histories['14ym01v2a7x'].unshift({id:String(900000+i),date:String(100+i),comment_text:'Synthetic',reply_count:1});
  f.override=u=>u.pathname.startsWith('/api/v2/comment/')?Response.json({comments:[{id:'reply'+u.pathname.split('/')[4],date:'101',reply_count:0,comment_text:'Synthetic reply'}]}):null;
- const result=await composePortfolioSnapshot({execute:async request=>f.run(request)},false,()=>f.now);
+ const result=await composeAt(f,{execute:async request=>f.run(request)});
  assert.equal(result.condition,'snapshot_segment_request_budget');assert.equal(result.complete,false);assert.equal(result.projects,undefined);assert.ok(f.trace.every(x=>x.method==='GET'));
 });
 test('bound aggregate retains revocation, Paused/closed and missing membership results',async()=>{
@@ -398,7 +399,7 @@ test('bound aggregate retains revocation, Paused/closed and missing membership r
  f.histories[id].unshift({id:'1',date:'200',comment_text:'Owner update',reply_count:1});
  f.override=(u,i)=>u.pathname==='/api/v2/comment/1/reply'?Response.json({comments:[{id:'7',date:'201',comment_text:'AUTHORITY_REVOKED STAFFOPS-04',reply_count:0}]}):null;
  f.tasks['14ym01ure5x'].status={status:'paused'};f.missingMember=true;
- const r=await composePortfolioSnapshot({execute:input=>f.run(input)},false,()=>f.now);
+ const r=await composeAt(f,{execute:input=>f.run(input)});
  assert.equal(r.complete,true);
  assert.equal(r.projects.find(p=>p.task.id===id).authority.admitted,false);
  assert.equal(r.projects.find(p=>p.task.id==='14ym01ure5x').authority.admitted,false);
@@ -411,18 +412,18 @@ test('bound aggregate rejects tampered history and description even when session
   r=>({...r,projects:r.projects.map((p,i)=>i? p:{...p,task:{...p.task,home_list_id:'unexpected'}})}),
  ]) {
   const f=fixture(),real=currentSize(f);
-  const r=await composePortfolioSnapshot({execute:async request=>{const response=await real.execute(request);return request.segment==='extended'?damage(response):response;}},false,()=>f.now);
+  const r=await composeAt(f,{execute:async request=>{const response=await real.execute(request);return request.segment==='extended'?damage(response):response;}});
   assert.equal(r.complete,false);assert.equal(r.condition,'snapshot_authority_shape_unverified');assert.equal(r.projects,undefined);
  }
 });
 test('bound aggregate keeps unknown active registry members uncovered and related reads explicitly optional',async()=>{
  const f=fixture();
  f.override=u=>u.pathname==='/api/v2/list/'+PORTFOLIO+'/task'?Response.json({tasks:[...Object.keys({...PROJECTS,...READ_ONLY_PROJECTS}).map(id=>f.tasks[id]),{id:'not-allowlisted',status:{status:'in progress'}}]}):null;
- const r=await composePortfolioSnapshot({execute:input=>f.run(input)},true,()=>f.now);
+ const r=await composeAt(f,{execute:input=>f.run(input)},true);
  assert.equal(r.complete,false);assert.equal(r.coverage.all_active_registry_covered,false);
  assert.deepEqual(r.coverage.uncovered_active_registry_ids,['not-allowlisted']);assert.equal(r.related.length,4);
  assert.equal(f.trace.some(x=>x.url.includes('/task/not-allowlisted')),false);
- const g=fixture(),q=await composePortfolioSnapshot({execute:input=>g.run(input)},false,()=>g.now);
+ const g=fixture(),q=await composeAt(g,{execute:input=>g.run(input)});
  assert.equal(q.complete,true);assert.equal(q.related,undefined);assert.equal(g.trace.some(x=>x.url.includes('/task/14ym01v0mg7')),false);
 });
 
@@ -434,9 +435,9 @@ function currentHeartbeat(f) {
 }
 test('current-sized 56-read aggregate plus one preview and verified 3-request panel apply fits exactly 60',async()=>{
  const f=fixture(),service=currentSize(f);currentHeartbeat(f);
- const snap=await composePortfolioSnapshot(service,false,()=>f.now);
+ const snap=await composeAt(f,service);
  assert.equal(snap.complete,true);assert.equal(snap.heartbeat.comments.length,29);
- assert.deepEqual(snap.segment_requests,{core:19,extended:37});assert.equal(snap.api_requests,56);
+ assert.deepEqual(snap.segment_requests,{core:19,staff:24,extended:13});assert.equal(snap.api_requests,56);
  const preview=await service.execute({action:'preview_report',resource:{kind:'panel'},expected_sha256:snap.panel.sha256,edits});
  assert.equal(preview.state,'preview');assert.equal(preview.api_requests,1);
  const r=await service.execute({action:'apply_report',plan_sha256:preview.plan_sha256,request_id:'full_portfolio_panel_1',confirmation:confirm});
@@ -444,9 +445,19 @@ test('current-sized 56-read aggregate plus one preview and verified 3-request pa
  assert.equal(f.trace.filter(x=>x.method==='PUT').length,1);assert.equal(f.trace.at(-1).method,'GET');
  assert.ok(f.panel.endsWith('KEEP USER AUDIT'));
 });
+async function unpacedReservationFixture(service){
+ const snapshot_id=crypto.randomUUID();
+ const core=await service.execute({action:'snapshot_segment',segment:'core',snapshot_id});
+ const shared={snapshot_id,registry:core.registry,registry_sha256:core.registry_sha256};
+ const staff=await service.execute({action:'snapshot_segment',segment:'staff',...shared});
+ const rest=await service.execute({action:'snapshot_segment',segment:'extended',...shared});
+ assert.equal(core.api_requests+staff.api_requests+rest.api_requests,56);
+ assert.equal(staff.segment_complete,true);assert.equal(rest.segment_complete,true);
+ return {panel:core.panel,complete:core.segment_complete};
+}
 test('one additional read makes room insufficient: stop before reserving or making a PUT; fresh source after cooldown',async()=>{
  const f=fixture(),service=currentSize(f);currentHeartbeat(f);
- const snap=await composePortfolioSnapshot(service,false,()=>f.now);assert.equal(snap.complete,true);
+ const snap=await unpacedReservationFixture(service);assert.equal(snap.complete,true);
  const extra=await service.execute({action:'read_report',resource:{kind:'panel'}});
  assert.equal(extra.api_requests,1);
  const preview=await service.execute({action:'preview_report',resource:{kind:'panel'},expected_sha256:snap.panel.sha256,edits});
@@ -467,7 +478,7 @@ test('one additional read makes room insufficient: stop before reserving or maki
 });
 test('an interleaving reader cannot steal the reserved report verification slot',async()=>{
  const f=fixture(),service=currentSize(f);currentHeartbeat(f);
- const snap=await composePortfolioSnapshot(service,false,()=>f.now);
+ const snap=await unpacedReservationFixture(service);
  const preview=await service.execute({action:'preview_report',resource:{kind:'panel'},expected_sha256:snap.panel.sha256,edits});
  let interleaved;
  const prior=f.override;
@@ -487,7 +498,7 @@ test('an interleaving reader cannot steal the reserved report verification slot'
 });
 test('a slow PUT timestamps reserved verification capacity at its actual GET start',async()=>{
  const f=fixture(),service=currentSize(f);currentHeartbeat(f);
- const snap=await composePortfolioSnapshot(service,false,()=>f.now);
+ const snap=await unpacedReservationFixture(service);
  const preview=await service.execute({action:'preview_report',resource:{kind:'panel'},expected_sha256:snap.panel.sha256,edits});
  const started=f.now,prior=f.override;
  f.override=(u,i)=>{
@@ -506,6 +517,33 @@ test('a slow PUT timestamps reserved verification capacity at its actual GET sta
  assert.equal(f.sql.exec('SELECT COUNT(*) AS n FROM clickup_access_budget')[0].n,2);
 });
 
+// 27 Dec current observed counts (CQL aggregates, not full authority):
+// root comments 558 / 52 replies in 35 threads; heartbeat 29.
+const actualCounts={'14ym01uvycx':39,'14ym01ujz0n':84,'14ym01uz18p':56,'14ym01v2a7x':221,'14ym01ure5x':14,'14ym01ukufq':40,'14ym01uedtu':69,'14ym01urjt9':35};
+const actualGroups={'14ym01uvycx':[1,1],'14ym01uz18p':[1],'14ym01ure5x':[1],'14ym01ukufq':[1,1],'14ym01uedtu':[1,1,1,1,1],'14ym01v2a7x':[...Array(17).fill(2),...Array(7).fill(1)]};
+test('75-read current volume fits three private segments and rolling budget with one bounded pace',async()=>{
+ const f=fixture(),service=currentSize(f,actualCounts,actualGroups);currentHeartbeat(f);
+ const slots=[],waits=[];
+ const wrapped={execute:async input=>{const r=await service.execute(input);slots.push(f.sql.exec('SELECT COUNT(*) AS n FROM clickup_access_budget')[0].n);return r;}};
+ const snap=await composePortfolioSnapshot(wrapped,false,()=>f.now,async ms=>{waits.push(ms);f.advance(ms);});
+ assert.equal(snap.complete,true);assert.equal(snap.projects.length,8);assert.equal(snap.heartbeat.comments.length,29);
+ assert.deepEqual(snap.segment_requests,{core:21,staff:34,extended:20});assert.equal(snap.api_requests,75);
+ assert.equal(snap.projects.reduce((n,p)=>n+p.comments.length,0),558);assert.equal(snap.projects.reduce((n,p)=>n+Object.values(p.replies).flat().length,0),52);
+ assert.equal(snap.projects.every(p=>p.authority.admitted),true);
+ assert.deepEqual(waits,[60001]);assert.deepEqual(slots,[21,55,20]);
+ assert.equal(f.trace.filter(x=>new URL(x.url).pathname==='/api/v2/list/'+PORTFOLIO+'/task').length,1);
+ const preview=await wrapped.execute({action:'preview_report',resource:{kind:'panel'},expected_sha256:snap.panel.sha256,edits});
+ const report=await wrapped.execute({action:'apply_report',plan_sha256:preview.plan_sha256,request_id:'actual_size_report',confirmation:confirm});
+ assert.equal(report.verified,true);assert.equal(f.trace.length,79);assert.ok(slots.every(n=>n<=60));
+});
+test('pacing interruption or overlong delay fails closed before returning authority or doing another read',async()=>{
+ for(const advance of [0,130001]){
+  const f=fixture(),service=currentSize(f,actualCounts,actualGroups);currentHeartbeat(f);
+  const snap=await composePortfolioSnapshot(service,false,()=>f.now,async()=>f.advance(advance));
+  assert.equal(snap.complete,false);assert.equal(snap.condition,'snapshot_pacing_window_unavailable');assert.equal(snap.projects,undefined);
+  assert.equal(snap.api_requests,55);assert.ok(f.trace.every(t=>t.method==='GET'));
+ }
+});
 // A hash proves which bytes were received, not that the original description
 // was complete. The historical ClickUp truncation marker at EOF is a write stop.
 test('refuse preview against an explicitly truncated task, panel or list even with exact source hash',async()=>{

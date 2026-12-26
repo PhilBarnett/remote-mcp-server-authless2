@@ -71,11 +71,11 @@ try {
   console.log('PASS: private Worker RPC → Durable Object SQLite; scoped reads; empty-ack/escaped reporting independently verified; reserved write reconciled without replay; public fetch404; unrelated target denied.');
 } finally {await mf.dispose();}
 
-// A fresh native runtime exercises the unchanged public snapshot tool through two
-// distinct private RPC calls. Synthetic current-sized fixture; no real ClickUp writes.
+// A fresh native runtime exercises the unchanged public snapshot tool through three
+// distinct private RPC calls. Synthetic fixture matches current 27 Dec CQL counts; no real ClickUp writes.
 const {PROJECTS,READ_ONLY_PROJECTS,PORTFOLIO,PANEL}=await import('../coordinator/clickup-access.mjs');
 const all={...PROJECTS,...READ_ONLY_PROJECTS};
-const counts={'14ym01uvycx':39,'14ym01ujz0n':80,'14ym01uz18p':53,'14ym01v2a7x':161,'14ym01ure5x':9,'14ym01ukufq':17,'14ym01uedtu':55,'14ym01urjt9':24};
+const counts={'14ym01uvycx':39,'14ym01ujz0n':84,'14ym01uz18p':56,'14ym01v2a7x':221,'14ym01ure5x':14,'14ym01ukufq':40,'14ym01uedtu':69,'14ym01urjt9':35};
 const tasks=Object.entries(all).map(([id,p])=>({id,name:'Synthetic '+p.code,list:{id:p.home},description:'Synthetic original '+p.code,status:{status:'in progress'}}));
 const history=new Map(),replyMap=new Map(),portfolioTrace=[];
 const heartbeatHistory=Array.from({length:28},(_,j)=>({id:String(7000000+j),date:String(101+j),reply_count:0,comment_text:'Synthetic Stage5 history'}));
@@ -87,7 +87,7 @@ for(const [id,p] of Object.entries(all)){
   for(let j=1;j<counts[id];j++)comments.unshift({id:String(8500000+(++serial)),date:String(100+serial),reply_count:0,comment_text:'Synthetic fixture history'});
   history.set(id,comments);
 }
-for(const [id,groups] of Object.entries({'14ym01uvycx':[1],'14ym01uedtu':[1,1,1],'14ym01v2a7x':[1,1,1,1,2,1,5,1,1,1,2,4,1,1,1,1]})){
+for(const [id,groups] of Object.entries({'14ym01uvycx':[1,1],'14ym01uz18p':[1],'14ym01ure5x':[1],'14ym01ukufq':[1,1],'14ym01uedtu':[1,1,1,1,1],'14ym01v2a7x':[...Array(17).fill(2),...Array(7).fill(1)]})){
   groups.forEach((size,j)=>{const c=history.get(id)[j];c.reply_count=size;replyMap.set(c.id,Array.from({length:size},(_,i)=>({id:c.id+'-'+i,date:String(600+i),reply_count:0,comment_text:'Synthetic reply'})));});
 }
 const publicClient=await build({stdin:{contents:`import {runClickUpCoordinator} from '../src/tools/clickup-coordinator.ts';
@@ -99,7 +99,7 @@ const portfolioOptions={workers:[{name:'portfolio-client',modules:true,script:pu
   durableObjects:{VERDICTS:{className:'VerdictLedger',useSQLite:true}},
   bindings:{CLICKUP_READ_TOKEN:'private-api-read',CLICKUP_PROJECTION_TOKEN:'private-api-write'},
   outboundService:async request=>{
-    const u=new URL(request.url);portfolioTrace.push({method:request.method,path:u.pathname});assert.equal(u.origin,'https://api.clickup.com');
+    const u=new URL(request.url);portfolioTrace.push({method:request.method,path:u.pathname,at:Date.now()});assert.equal(u.origin,'https://api.clickup.com');
     assert.equal(request.headers.get('Authorization'),request.method==='GET'?'private-api-read':'private-api-write');
     if(u.pathname===PANEL){
       if(request.method==='PUT'){fixturePanel=(await request.json()).content;return new Response(null,{status:204});}
@@ -121,17 +121,18 @@ try {
   const client=await portfolioMf.getWorker('portfolio-client');
   const response=await client.fetch('https://client.invalid/',{method:'POST',body:JSON.stringify({action:'snapshot',scope:'portfolio'})});
   assert.equal(response.status,200);const r=await response.json();
-  assert.equal(r.complete,true);assert.equal(r.projects.length,8);assert.equal(r.api_requests,56);assert.deepEqual(r.segment_requests,{core:19,extended:37});assert.equal(r.heartbeat.comments.length,29);
-  assert.equal(r.projects.reduce((n,p)=>n+p.comments.length,0),438);assert.equal(r.projects.reduce((n,p)=>n+Object.values(p.replies).flat().length,0),29);
+  assert.equal(r.complete,true);assert.equal(r.projects.length,8);assert.equal(r.api_requests,75);assert.deepEqual(r.segment_requests,{core:21,staff:34,extended:20});assert.equal(r.heartbeat.comments.length,29);
+  assert.equal(r.projects.reduce((n,p)=>n+p.comments.length,0),558);assert.equal(r.projects.reduce((n,p)=>n+Object.values(p.replies).flat().length,0),52);
   assert.equal(r.projects.every(p=>p.authority.admitted),true);assert.equal(r.projects.filter(p=>p.authority.report_write_allowlisted).length,3);
-  assert.equal(portfolioTrace.filter(t=>t.path==='/api/v2/list/'+PORTFOLIO+'/task').length,1);assert.equal(portfolioTrace.length,56);
+  assert.equal(portfolioTrace.filter(t=>t.path==='/api/v2/list/'+PORTFOLIO+'/task').length,1);assert.equal(portfolioTrace.length,75);
   assert.equal(r.write_performed,false);assert.ok(portfolioTrace.every(t=>t.method==='GET'));
   const call=input=>client.fetch('https://client.invalid/',{method:'POST',body:JSON.stringify(input)}).then(x=>x.json());
   const preview=await call({action:'preview_report',resource:{kind:'panel'},expected_sha256:r.panel.sha256,edits:[{find:'Synthetic panel',replace:'Verified synthetic panel'}]});
   assert.equal(preview.api_requests,1);assert.equal(preview.state,'preview');
   const report=await call({action:'apply_report',plan_sha256:preview.plan_sha256,request_id:'native_full_portfolio_panel',confirmation:'CONFIRM CLICKUP COORDINATOR REPORT'});
-  assert.equal(report.verified,true);assert.equal(report.api_requests,3);assert.equal(portfolioTrace.length,60);
+  assert.equal(report.verified,true);assert.equal(report.api_requests,3);assert.equal(portfolioTrace.length,79);
+  assert.ok(portfolioTrace.every(t=>portfolioTrace.filter(x=>x.at>t.at-60000&&x.at<=t.at).length<=60),'actual rolling 60-second trace cap');
   assert.equal(portfolioTrace.filter(t=>t.method==='PUT').length,1);assert.equal(portfolioTrace.at(-1).method,'GET');
   assert.ok(fixturePanel.endsWith('KEEP AUDIT'));
-  console.log('PASS: public portfolio snapshot via two private native RPCs; 19+37 GETs, eight originals, complete 438 comments and 29 replies, one registry read, unchanged write allowlist; preview and verify one synthetic panel PUT within 60 rolling requests.');
+  console.log('PASS: public portfolio snapshot via three private native RPCs; 21+34+20 GETs, eight originals, complete 558 comments and 52 replies, one registry read, unchanged write allowlist; preview and verify one synthetic panel PUT within 60 rolling requests.');
 } finally {await portfolioMf.dispose();}

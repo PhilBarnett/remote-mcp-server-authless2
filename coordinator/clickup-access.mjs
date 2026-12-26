@@ -262,9 +262,9 @@ export async function executeClickUp(input,env,sql,fetcher=fetch,clock=Date.now)
     if(input.action==='snapshot_segment') {
       // Private RPC only: public tool action schema never accepts this operation.
       const base=['action','segment','snapshot_id'];
-      if(!['core','extended','related'].includes(input.segment))fail('invalid_snapshot_segment');
-      keys(input,input.segment==='extended'?[...base,'registry','registry_sha256']:base,
-        input.segment==='extended'?[...base,'registry','registry_sha256']:base);
+      if(!['core','staff','extended','related'].includes(input.segment))fail('invalid_snapshot_segment');
+      const withRegistry=input.segment==='staff'||input.segment==='extended';
+      keys(input,withRegistry?[...base,'registry','registry_sha256']:base,withRegistry?[...base,'registry','registry_sha256']:base);
       if(typeof input.snapshot_id!=='string'||!/^[a-f0-9-]{36}$/.test(input.snapshot_id))fail('invalid_snapshot_id');
       const meta={segment:input.segment,snapshot_id:input.snapshot_id,scope:'portfolio',segment_complete:true,complete:false,read_only:true,write_performed:false};
       if(input.segment==='core') {
@@ -275,13 +275,14 @@ export async function executeClickUp(input,env,sql,fetcher=fetch,clock=Date.now)
         result={...meta,heartbeat:{task:hbTask,...hb},registry:entries,registry_sha256:await digest(JSON.stringify(entries)),
           panel:await target(api,{kind:'panel'}),portfolio:await target(api,{kind:'portfolio'}),projects,
           coverage:{read_allowlisted:Object.keys(SUPERVISED_READ_PROJECTS),uncovered_active_registry_ids:uncovered,all_active_registry_covered:uncovered.length===0}};
-      } else if(input.segment==='extended') {
+      } else if(withRegistry) {
         const entries=input.registry;
         if(!object(entries)||entries.list_id!==PORTFOLIO||entries.complete!==true||!Array.isArray(entries.tasks)||
           entries.tasks.some(t=>!object(t)||typeof t.id!=='string')||new Set(entries.tasks.map(t=>t.id)).size!==entries.tasks.length||
           await digest(JSON.stringify(entries))!==input.registry_sha256)fail('snapshot_registry_unverified');
         const projects=[];
-        for(const id of Object.keys(READ_ONLY_PROJECTS)){const task=await readTask(api,id),history=await readComments(api,id);projects.push({task,...history,authority:authority(id,task,history,entries)});}
+        const ids=input.segment==='staff'?['14ym01v2a7x']:Object.keys(READ_ONLY_PROJECTS).filter(id=>id!=='14ym01v2a7x');
+        for(const id of ids){const task=await readTask(api,id),history=await readComments(api,id);projects.push({task,...history,authority:authority(id,task,history,entries)});}
         result={...meta,registry_sha256:input.registry_sha256,projects};
       } else {
         const related=[];
