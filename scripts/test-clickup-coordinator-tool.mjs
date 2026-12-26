@@ -6,6 +6,8 @@ test('invalid action combinations and out-of-scope targets never reach the priva
   let calls=0;const env={CLICKUP_COORDINATOR:{execute:async()=>{calls++;}}};
   for(const input of [
     {action:'snapshot'}, {action:'snapshot',scope:'heartbeat',task_id:'14ym01uvycx'},
+    {action:'snapshot_segment',segment:'core',snapshot_id:'00000000-0000-0000-0000-000000000000'},
+    {action:'snapshot',scope:'portfolio',segment:'extended',registry:{tasks:[]}},
     {action:'task',task_id:'9258'}, {action:'task',task_id:'14ym01uvycx',url:'https://untrusted.invalid'},
     {action:'read_report',resource:{kind:'panel'},scope:'portfolio'},
     {action:'read_report',resource:{kind:'task',task_id:'9258'}},
@@ -33,10 +35,14 @@ test('service absence and RPC errors are explicit without exposing transport det
 test('complete or blocked API results retain their exact evidence rather than inventing success',async()=>{
   const requests=[];let result={complete:false,state:'blocked',condition:'api_rate_limited',retry_after_seconds:60};
   const env={CLICKUP_COORDINATOR:{execute:async input=>{requests.push(input);return result;}}};
-  assert.deepEqual(await runClickUpCoordinator({action:'snapshot',scope:'portfolio'},env),result);
+  const blocked=await runClickUpCoordinator({action:'snapshot',scope:'portfolio'},env);
+  assert.equal(blocked.complete,false);assert.equal(blocked.state,'blocked');assert.equal(blocked.condition,result.condition);
+  assert.equal(blocked.retry_after_seconds,result.retry_after_seconds);assert.equal(blocked.projects,undefined);
+  assert.equal(blocked.write_performed,false);
   result={complete:true,read_only:true,api_requests:2,heartbeat:{comments:[]}};
   assert.deepEqual(await runClickUpCoordinator({action:'snapshot',scope:'heartbeat'},env),result);
-  assert.deepEqual(requests,[{action:'snapshot',scope:'portfolio'},{action:'snapshot',scope:'heartbeat'}]);
+  assert.equal(requests.length,2);assert.equal(requests[0].action,'snapshot_segment');assert.equal(requests[0].segment,'core');
+  assert.match(requests[0].snapshot_id,/^[a-f0-9-]{36}$/);assert.deepEqual(requests[1],{action:'snapshot',scope:'heartbeat'});
 });
 
 test('newly admitted IDs are task-read only; never direct report or evidence targets',async()=>{

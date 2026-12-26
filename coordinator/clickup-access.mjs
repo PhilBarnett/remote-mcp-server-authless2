@@ -40,24 +40,53 @@ export function initClickUp(sql) {
   sql.exec('CREATE TABLE IF NOT EXISTS clickup_access_budget (at INTEGER NOT NULL)');
   sql.exec('CREATE TABLE IF NOT EXISTS clickup_access_cooldown (id INTEGER PRIMARY KEY CHECK(id=1), until_ms INTEGER NOT NULL)');
 }
-function reserveRequest(sql,now) {
+function checkCooldown(sql,now) {
   const pause=[...sql.exec('SELECT until_ms FROM clickup_access_cooldown WHERE id=1')][0];
-  if(pause?.until_ms>now) throw new AccessError('api_rate_limited',Math.ceil((pause.until_ms-now)/1000));
-  sql.exec('DELETE FROM clickup_access_budget WHERE at<=?',now-60000);
-  const b=[...sql.exec('SELECT COUNT(*) AS n, MIN(at) AS oldest FROM clickup_access_budget')][0];
-  // Leave room for the existing heartbeat and other uses of the same API token.
-  if(b.n>=60) throw new AccessError('api_request_budget',Math.max(1,Math.ceil((b.oldest+60000-now)/1000)));
-  sql.exec('INSERT INTO clickup_access_budget VALUES (?)',now);
+  if(pause?.until_ms>now)throw new AccessError('api_rate_limited',Math.ceil((pause.until_ms-now)/1000));
 }
-function makeApi(env,sql,fetcher,clock) {
-  let requests=0,sourceDate=null;
+function reserveRequests(sql,now,count=1,holdMs=0) {
+  checkCooldown(sql,now);
+  sql.exec('DELETE FROM clickup_access_budget WHERE at<=?',now-60000);
+  const b=[...sql.exec('SELECT COUNT(*) AS n FROM clickup_access_budget')][0];
+  // The existing shared rolling ceiling stays at 60. Before a report mutation,
+  // reserve both the PUT and its verification GET synchronously, so an
+  // interleaving read cannot consume the verification slot.
+  const deficit=b.n+count-60;
+  if(deficit>0) {
+    const release=[...sql.exec('SELECT at FROM clickup_access_budget ORDER BY at LIMIT 1 OFFSET ?',deficit-1)][0];
+    throw new AccessError('api_request_budget',Math.max(1,Math.ceil((release.at+60000-now)/1000)));
+  }
+  const slots=[];
+  for(let i=0;i<count;i++) {
+    if(holdMs) {
+      const at=now+holdMs;
+      const [{slot}]=[...sql.exec('INSERT INTO clickup_access_budget VALUES (?) RETURNING rowid AS slot',at)];
+      slots.push({slot,at});
+    } else sql.exec('INSERT INTO clickup_access_budget VALUES (?)',now);
+  }
+  return slots;
+}
+function makeApi(env,sql,fetcher,clock,maxRequests=Infinity) {
+  let requests=0,sourceDate=null,reserved=[];
   return {
     get requests(){return requests;}, get sourceDate(){return sourceDate;},
+    reserveReportPair(){reserved.push(...reserveRequests(sql,clock(),2,30000));},
     async call(path,method='GET',body,{acknowledgementOnly=false}={}) {
       if(!path.startsWith('/api/v2/')&&!path.startsWith('/api/v3/')) fail('invalid_api_path');
       const token=method==='GET'?env.CLICKUP_READ_TOKEN:env.CLICKUP_PROJECTION_TOKEN;
       if(!token) fail(method==='GET'?'read_credential_unavailable':'report_credential_unavailable');
-      reserveRequest(sql,clock()); requests++;
+      if(requests>=maxRequests)fail("snapshot_segment_request_budget");
+      if(reserved.length) {
+        const now=clock();checkCooldown(sql,now);
+        const slot=reserved.shift();
+        const row=[...sql.exec('SELECT at FROM clickup_access_budget WHERE rowid=?',slot.slot)][0];
+        // Held slots count against the same ceiling; re-time each to the actual
+        // request start, rather than letting a slow PUT age the readback early.
+        if(row?.at===slot.at&&row.at>now-60000)
+          sql.exec('UPDATE clickup_access_budget SET at=? WHERE rowid=?',now,slot.slot);
+        else reserveRequests(sql,now);
+      } else reserveRequests(sql,clock());
+      requests++;
       let response;
       try { response=await fetcher('https://api.clickup.com'+path,{method,redirect:'manual',signal:AbortSignal.timeout(12000),
         headers:{Authorization:token,Accept:'application/json','Cache-Control':'no-cache, no-store',...(body?{'Content-Type':'application/json'}:{})},
@@ -80,6 +109,7 @@ function makeApi(env,sql,fetcher,clock) {
     }
   };
 }
+const hasTruncatedMarker=value=>/\\?\[truncated\\?\]\s*$/i.test(value);
 function taskShape(task,id) {
   if(!object(task)||String(task.id)!==id||typeof task.name!=='string'||!object(task.list)||!task.list.id) fail('task_identity_unverified');
   const home=SUPERVISED_READ_PROJECTS[id]?.home;
@@ -90,7 +120,7 @@ function taskShape(task,id) {
   const field=Object.hasOwn(SUPERVISED_READ_PROJECTS,id)&&Array.isArray(task.custom_fields)?task.custom_fields.find(f=>f.id===WORKING_CHAT_FIELD):null;
   const working_chat={field_id:WORKING_CHAT_FIELD,field_returned:!!field,
     value:typeof field?.value==='string'?field.value:null};
-  const description_truncated_marker=/\\?\[truncated\\?\]\s*$/i.test(description);
+  const description_truncated_marker=hasTruncatedMarker(description);
   return {id,name:task.name,description,description_truncated_marker,working_chat,status:task.status,archived:task.archived===true,home_list_id:String(task.list.id),date_updated:task.date_updated??null,url:'https://app.clickup.com/t/'+id};
 }
 async function readTask(api,id) {
@@ -161,10 +191,10 @@ function authority(id,task,history,entries) {
 }
 async function target(api,ref) {
   keys(ref,['kind','task_id'],['kind']);
-  if(ref.kind==='task') { if(!PROJECTS[ref.task_id]) fail('report_task_not_allowlisted'); const t=await readTask(api,ref.task_id);return {text:t.description,sha256:t.sha256,path:'/api/v2/task/'+ref.task_id,bodyKey:'markdown_description'}; }
+  if(ref.kind==='task') { if(!PROJECTS[ref.task_id]) fail('report_task_not_allowlisted'); const t=await readTask(api,ref.task_id);return {text:t.description,sha256:t.sha256,content_truncated_marker:t.description_truncated_marker,path:'/api/v2/task/'+ref.task_id,bodyKey:'markdown_description'}; }
   if(ref.task_id!==undefined) fail('invalid_target');
-  if(ref.kind==='panel') {const r=await api.call(PANEL+'?content_format=text%2Fmd');if(r?.id&&r.id!=='8cq1kxu-436')fail('panel_identity_mismatch');if(typeof r?.content!=='string')fail('panel_content_unavailable');return {text:r.content,sha256:await digest(r.content),path:PANEL,bodyKey:'content'};}
-  if(ref.kind==='portfolio') {const r=await api.call('/api/v2/list/'+PORTFOLIO);if(String(r?.id)!==PORTFOLIO||typeof r?.content!=='string')fail('list_identity_mismatch');return {text:r.content,sha256:await digest(r.content),path:'/api/v2/list/'+PORTFOLIO,bodyKey:'content'};}
+  if(ref.kind==='panel') {const r=await api.call(PANEL+'?content_format=text%2Fmd');if(r?.id&&r.id!=='8cq1kxu-436')fail('panel_identity_mismatch');if(typeof r?.content!=='string')fail('panel_content_unavailable');return {text:r.content,sha256:await digest(r.content),content_truncated_marker:hasTruncatedMarker(r.content),path:PANEL,bodyKey:'content'};}
+  if(ref.kind==='portfolio') {const r=await api.call('/api/v2/list/'+PORTFOLIO);if(String(r?.id)!==PORTFOLIO||typeof r?.content!=='string')fail('list_identity_mismatch');return {text:r.content,sha256:await digest(r.content),content_truncated_marker:hasTruncatedMarker(r.content),path:'/api/v2/list/'+PORTFOLIO,bodyKey:'content'};}
   fail('invalid_target');
 }
 function reportBoundary(before,ref) {
@@ -195,12 +225,18 @@ async function readbackDigest(value,ref) {
   return digest(prefix+value.slice(boundary));
 }
 async function reportMatches(readback,plan) {
+  // A matching hash of truncated bytes is not independent verification of
+  // the complete record, including reservations prepared before this guard.
+  if(hasTruncatedMarker(readback.text))return false;
   if(readback.sha256===plan.after_sha256) return true;
   // Old plans did not retain this fingerprint; fail closed for those reservations.
   return !!plan.after_readback_sha256 &&
     await readbackDigest(readback.text,plan.resource)===plan.after_readback_sha256;
 }
 export function patched(before,ref,edits) {
+  // Do not replace any original description, list or control page from a
+  // partial/truncated source, even when its hash and patch fragments match.
+  if(hasTruncatedMarker(before))fail('report_source_truncated');
   if(!Array.isArray(edits)||!edits.length||edits.length>8) fail('invalid_patch');
   const boundary=reportBoundary(before,ref);
   let prefix=before.slice(0,boundary);const tail=before.slice(boundary);
@@ -218,12 +254,41 @@ async function admittedForReport(api,id) {
   return h;
 }
 export async function executeClickUp(input,env,sql,fetcher=fetch,clock=Date.now) {
-  const api=makeApi(env,sql,fetcher,clock); const checkedAt=new Date(clock()).toISOString();
+  const api=makeApi(env,sql,fetcher,clock,input?.action==="snapshot_segment"?45:Infinity); const checkedAt=new Date(clock()).toISOString();
   try {
     if(encoder.encode(JSON.stringify(input)).length>180000)fail('request_too_large');
-    keys(input,['action','scope','include_related','task_id','resource','expected_sha256','edits','plan_sha256','request_id','confirmation','comment_text'],['action']);
+    keys(input,['action','scope','include_related','task_id','resource','expected_sha256','edits','plan_sha256','request_id','confirmation','comment_text','segment','snapshot_id','registry','registry_sha256'],['action']);
     let result;
-    if(input.action==='snapshot') {
+    if(input.action==='snapshot_segment') {
+      // Private RPC only: public tool action schema never accepts this operation.
+      const base=['action','segment','snapshot_id'];
+      if(!['core','extended','related'].includes(input.segment))fail('invalid_snapshot_segment');
+      keys(input,input.segment==='extended'?[...base,'registry','registry_sha256']:base,
+        input.segment==='extended'?[...base,'registry','registry_sha256']:base);
+      if(typeof input.snapshot_id!=='string'||!/^[a-f0-9-]{36}$/.test(input.snapshot_id))fail('invalid_snapshot_id');
+      const meta={segment:input.segment,snapshot_id:input.snapshot_id,scope:'portfolio',segment_complete:true,complete:false,read_only:true,write_performed:false};
+      if(input.segment==='core') {
+        const hbTask=await readTask(api,'14ym01uz1g4'),hb=await readComments(api,hbTask.id),entries=await registry(api);
+        const projects=[];
+        for(const id of Object.keys(PROJECTS)){const task=await readTask(api,id),history=await readComments(api,id);projects.push({task,...history,authority:authority(id,task,history,entries)});}
+        const uncovered=entries.tasks.filter(t=>!Object.hasOwn(SUPERVISED_READ_PROJECTS,t.id)&&!t.archived&&!/^(paused|complete|completed|closed)$/i.test(typeof t.status==='string'?t.status:t.status?.status??'')).map(t=>t.id);
+        result={...meta,heartbeat:{task:hbTask,...hb},registry:entries,registry_sha256:await digest(JSON.stringify(entries)),
+          panel:await target(api,{kind:'panel'}),portfolio:await target(api,{kind:'portfolio'}),projects,
+          coverage:{read_allowlisted:Object.keys(SUPERVISED_READ_PROJECTS),uncovered_active_registry_ids:uncovered,all_active_registry_covered:uncovered.length===0}};
+      } else if(input.segment==='extended') {
+        const entries=input.registry;
+        if(!object(entries)||entries.list_id!==PORTFOLIO||entries.complete!==true||!Array.isArray(entries.tasks)||
+          entries.tasks.some(t=>!object(t)||typeof t.id!=='string')||new Set(entries.tasks.map(t=>t.id)).size!==entries.tasks.length||
+          await digest(JSON.stringify(entries))!==input.registry_sha256)fail('snapshot_registry_unverified');
+        const projects=[];
+        for(const id of Object.keys(READ_ONLY_PROJECTS)){const task=await readTask(api,id),history=await readComments(api,id);projects.push({task,...history,authority:authority(id,task,history,entries)});}
+        result={...meta,registry_sha256:input.registry_sha256,projects};
+      } else {
+        const related=[];
+        for(const id of ['14ym01v0mg7','14ym01uz18n','14ym01uz18q','14ym01ukupm'])related.push({task:await readTask(api,id),...await readComments(api,id)});
+        result={...meta,related};
+      }
+    } else if(input.action==='snapshot') {
       keys(input,['action','scope','include_related'],['action','scope']);
       if(!['portfolio','heartbeat'].includes(input.scope)||input.include_related!==undefined&&typeof input.include_related!=='boolean')fail('invalid_snapshot');
       const hbTask=await readTask(api,'14ym01uz1g4');const hb=await readComments(api,hbTask.id);
@@ -269,6 +334,16 @@ export async function executeClickUp(input,env,sql,fetcher=fetch,clock=Date.now)
         if(t.sha256!==plan.before_sha256)fail('report_source_changed');
         const after=patched(t.text,plan.resource,plan.edits);if(await digest(after)!==plan.after_sha256)fail('report_plan_conflict');
         if(after===t.text)return {schema:1,state:'unchanged',checkedAt,write_performed:false,api_requests:api.requests};
+        // Reserve capacity for both the PUT and its independent readback BEFORE
+        // reserving the write. If the remaining rolling budget cannot cover both,
+        // no durable write reservation or mutation has occurred.
+        try {api.reserveReportPair();}
+        catch(error) {
+          if(!(error instanceof AccessError))throw error;
+          return {schema:1,source:'clickup_standard_api',state:'blocked',complete:false,checkedAt,owner:'ChatGPT Work',
+            condition:error.condition,retry_after_seconds:error.retryAfter,api_requests:api.requests,write_performed:false,
+            next:'Wait for the reported cooldown and recheck the current report source before any new write.'};
+        }
         // Reserve BEFORE PUT. An unknown acknowledgement is only reconciled by GET.
         sql.exec('INSERT INTO clickup_access_writes VALUES (?,?,?,NULL)',input.request_id,hash,JSON.stringify(plan));
         await api.call(t.path,'PUT',{[t.bodyKey]:after,...(plan.resource.kind==='panel'?{content_format:'text/md',content_edit_mode:'replace'}:{})},{acknowledgementOnly:true});

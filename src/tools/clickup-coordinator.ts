@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { composePortfolioSnapshot } from "./portfolio-snapshot.mjs";
 
 const taskId = z.enum(["14ym01uvycx", "14ym01ujz0n", "14ym01uz18p", "14ym01uz18n", "14ym01uz18q", "14ym01ukupm", "14ym01v0mg7", "14ym01uz1g4", "14ym01v2a7x", "14ym01ure5x", "14ym01ukufq", "14ym01uedtu", "14ym01urjt9"]);
 const originalId = z.enum(["14ym01uvycx", "14ym01ujz0n", "14ym01uz18p"]);
@@ -33,6 +34,11 @@ export async function runClickUpCoordinator(input: unknown, bindings: ClickUpCoo
 	const parsed = clickupCoordinatorSchema.parse(input);
 	const request = actions[parsed.action].parse(parsed);
 	if (!bindings.CLICKUP_COORDINATOR) throw new Error("Private ClickUp coordinator service is unavailable; no API request was made.");
-	try { return await bindings.CLICKUP_COORDINATOR.execute(request); }
+	try {
+		if (request.action === "snapshot" && request.scope === "portfolio") {
+			return await composePortfolioSnapshot(bindings.CLICKUP_COORDINATOR, request.include_related === true);
+		}
+		return await bindings.CLICKUP_COORDINATOR.execute(request);
+	}
 	catch { throw new Error("Private ClickUp coordinator service call failed; reconcile any reserved write before retrying."); }
 }
