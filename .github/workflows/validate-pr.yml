@@ -93,5 +93,8 @@ jobs:
       - name: Test guarded Vimeo upload
         run: npm run test:vimeo
 
+      - name: Test Connecteam payroll read-only guards
+        run: node --experimental-strip-types --test scripts/test-connecteam-payroll.mjs
+
       - name: Enforce MCP tool ceiling
-        run: npm run audit:mcp-tools -- --max 104
+        run: npm run audit:mcp-tools -- --max 105
