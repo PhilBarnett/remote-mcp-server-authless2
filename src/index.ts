@@ -1,3 +1,4 @@
+import { readConnecteamPayroll, type ConnecteamPayrollEnv } from "./tools/connecteam-payroll";
 import { inspectInstagramInboxAccess } from "./tools/instagram-inbox-access";
 import { readCurtainGithubPullRequest } from "./tools/curtain-github-read";
 import { stagingMediaDiagnostics, stagingMediaMatches } from "./tools/staging-media-matches";
@@ -5506,6 +5507,19 @@ function createServer() {
 		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 	}, async (args) => {
 		try { return toolResult(await readIdempiereDb(args, env as unknown as DbEnv)); }
+		catch (error) { return toolError(error); }
+	});
+
+	server.registerTool("read_connecteam_payroll", {
+		description: "Read-only payroll access to one configured Blindmotion Connecteam time clock. Status verifies connection without employee data; period requires inclusive start_date and end_date (YYYY-MM-DD, maximum 45 days) and returns scoped roster identities, daily hours, pay-rule hours, timestamped shifts, breaks, time off and reconciliation warnings. No payroll writes, arbitrary URLs, rates, contact details, location data or credentials. Pending shift requests are not verified; MYOB remains authoritative for pay calculations.",
+		inputSchema: z.object({
+			action: z.enum(["status", "period"]),
+			start_date: z.string().optional(),
+			end_date: z.string().optional(),
+		}).strict(),
+		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+	}, async args => {
+		try { return toolResult(await readConnecteamPayroll(args, env as unknown as ConnecteamPayrollEnv)); }
 		catch (error) { return toolError(error); }
 	});
 

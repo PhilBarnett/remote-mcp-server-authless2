@@ -72,8 +72,11 @@ jobs:
       - name: Test scoped ClickUp API and private coordinator RPC
         run: node --test coordinator/test/clickup-access.test.mjs && node --experimental-strip-types --test scripts/test-clickup-coordinator-tool.mjs && node scripts/test-clickup-coordinator-runtime.mjs
 
+      - name: Test Connecteam payroll read-only guards
+        run: node --experimental-strip-types --test scripts/test-connecteam-payroll.mjs
+
       - name: Enforce MCP tool ceiling
-        run: npm run audit:mcp-tools -- --max 104
+        run: npm run audit:mcp-tools -- --max 105
 
       - name: Deploy Worker
         uses: cloudflare/wrangler-action@v3

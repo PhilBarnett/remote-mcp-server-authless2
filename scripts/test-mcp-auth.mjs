@@ -141,9 +141,14 @@ try {
 	assert.ok(toolsText.includes("set_staging_product_publication_guarded"));
 	const decode = text => JSON.parse(text.startsWith("event:") ? text.split("\n").find(line => line.startsWith("data: ")).slice(6) : text);
 	const listedTools = decode(toolsText).result.tools;
-	assert.equal(listedTools.length, 110);
-	assert.equal(new Set(listedTools.map(tool => tool.name )).size, 110);
+	assert.equal(listedTools.length, 111);
+	assert.equal(new Set(listedTools.map(tool => tool.name )).size, 111);
 	assert.equal(listedTools.find(tool => tool.name === "read_idempiere_database").annotations.readOnlyHint, true);
+	const payroll = listedTools.find(tool => tool.name === "read_connecteam_payroll");
+	assert.equal(payroll.annotations.readOnlyHint, true);
+	assert.deepEqual(payroll.inputSchema.properties.action.enum, ["status", "period"]);
+	const payrollDisabled = decode(await (await rpc(token.access_token, "tools/call", { name: "read_connecteam_payroll", arguments: {action:"status"} })).text()).result;
+	assert.deepEqual(JSON.parse(payrollDisabled.content[0].text), { configured: false, connected: false, read_only: true, pending_shift_requests_verified: false });
 	const clickup = listedTools.find(tool => tool.name === "manage_clickup_coordinator");
  assert.ok(clickup.inputSchema.properties.action.enum.includes("preview_report"));
  assert.equal(clickup.annotations.readOnlyHint, false);
