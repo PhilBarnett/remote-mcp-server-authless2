@@ -14,10 +14,10 @@ function fixture(options = {}) {
   const calls = [];
   const fetcher = async (value, init) => {
     const url = new URL(value); calls.push({url, init});
-    assert.equal(url.origin, 'https://api.connecteam.com'); assert.equal(init.method,'GET'); assert.equal(init.redirect,'error');
+    assert.equal(url.origin, 'https://api.connecteam.com'); assert.equal(init.method,'GET'); assert.equal(init.redirect,'manual');
     assert.equal(init.headers['X-API-KEY'],env.CONNECTEAM_PAYROLL_API_KEY); assert.ok(!init.body);
     if (options.fault === 'throw') throw Error('secret: '+env.CONNECTEAM_PAYROLL_API_KEY);
-    if (options.fault === 'redirect') return new Response('private error text',{status:302,headers:{Location:'https://example.invalid'}});
+    if (options.fault === 'redirect') return new Response('private error text',{status:302,headers:{Location:'https://example.invalid/private-redirect'}});
     if (url.pathname === '/time-clock/v1/time-clocks') return response({timeClocks:[{id:options.wrongClock?99999:12345,name:'Fixture',isArchived:options.archived??false}]});
     if (url.pathname === '/users/v1/users') {
       assert.equal(url.searchParams.get('userStatus'),'all');
@@ -67,5 +67,5 @@ test('paginates full roster and rejects incomplete paging and wrong/duplicate da
 });
 
 test('network and redirect failures are sanitized and no fallback is used', async () => {
- for (const fault of ['throw','redirect']) { const f=fixture({fault}); await assert.rejects(readConnecteamPayroll(period,env,f.fetcher),err=>!err.message.includes('fixture-secret')&&!err.message.includes('private error text')); assert.equal(f.calls.length,1); }
+ for (const fault of ['throw','redirect']) { const f=fixture({fault}); await assert.rejects(readConnecteamPayroll(period,env,f.fetcher),err=>!err.message.includes('fixture-secret')&&!err.message.includes('private error text')&&!err.message.includes('private-redirect')&&(fault !== 'redirect' || /no redirect was followed/.test(err.message))); assert.equal(f.calls.length,1); }
 });
