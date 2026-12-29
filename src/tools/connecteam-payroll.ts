@@ -99,9 +99,12 @@ async function get(fetcher: Fetcher, key: string, endpoint: string, query: Recor
 	for (const [name, value] of Object.entries(query)) url.searchParams.set(name, value);
 	let response: Response;
 	try {
-		response = await fetcher(url.toString(), { method: "GET", redirect: "error", signal: AbortSignal.timeout(20_000),
+		response = await fetcher(url.toString(), { method: "GET", redirect: "manual", signal: AbortSignal.timeout(20_000),
 			headers: { "X-API-KEY": key, Accept: "application/json" } });
 	} catch { return fail("Connecteam request failed or timed out; check connection and retry read only."); }
+	// Reject every redirect without following it or exposing the Location header.
+	// Manual mode also supports older Worker compatibility dates.
+	if (response.status >= 300 && response.status < 400) return fail("Connecteam returned an unexpected redirect; no redirect was followed.");
 	if (!response.ok) {
 		// Do not expose upstream error text, headers, URL, employee data or credentials.
 		return fail(`Connecteam read failed (HTTP ${response.status}). Check the configured credential and clock.`);
