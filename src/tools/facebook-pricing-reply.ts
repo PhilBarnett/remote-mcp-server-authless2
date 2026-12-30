@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { createCommentReader } from "./meta-comments";
+import { publicAnswer } from "./facebook-public-answer";
 
 const graphId = z.string().regex(/^\d{1,30}(?:_\d{1,30})?$/);
 const pageId = z.enum(["495035137016242", "1383784325241628"]);
@@ -16,26 +17,8 @@ type Config = ReturnType<Parameters<typeof createCommentReader>[0]>;
 type Ledger = { reserve(): Promise<boolean>; save(replyId: string): Promise<void> };
 type Result = Record<string, unknown>;
 
-const products = [
-	{ pattern: /\bstraight[ -]drop\b/i, name: "Straight Drop", path: "straightdrop-outdoor-blinds" },
-	{ pattern: /\b(?:zip[ -]?(?:grip|glide|sided|guided)|zipsided)\b/i, name: "ZipGrip", path: "zipsided-outdoor-blinds" },
-	{ pattern: /\bcable[ -]guid(?:e|ed)\b/i, name: "Cable Guide", path: "cableguide-outdoor-blinds" },
-];
-
-function priceEnquiry(message: string) {
-	const text = message.replace(/[’‘]/g, "'").replace(/[×]/g, "x").trim();
-	// Only short, standalone pricing requests. Everything else stays in the review queue.
-	const size = "\\d+(?:\\.\\d+)?\\s*(?:mm|cm|m)?";
-	const dimensions = size + "\\s*x\\s*" + size;
-	return new RegExp(
-		"^(?:hi[,! ]+)?(?:how much(?: is (?:it|this|one))?|what(?: is|'s) the price|price|cost)" +
-		"(?:\\s+(?:for\\s+)?" + dimensions + ")?(?:\\s+please)?[?.! ]*$",
-		"i",
-	).test(text);
-}
-
 function skip(reason: string): Result {
-	return { outcome: "review", posted: false, reason };
+	return { outcome: "review", review_category: "staff", posted: false, reason };
 }
 
 export async function runFacebookPricingReply(
@@ -79,25 +62,36 @@ export async function runFacebookPricingReply(
 		if (comment || typeof next !== "string" || !/^[A-Za-z0-9_+=/.-]{1,2048}$/.test(next) || next === after) break;
 		after = next;
 	}
-	if (!comment || comment.parent ||
-		typeof comment.from?.id !== "string" || !/^\d{1,30}$/.test(comment.from.id) ||
-		comment.from.id === input.page_id)
-		return skip("A top-level customer comment on the selected post could not be verified.");
+	if (!comment || comment.parent)
+		return skip("The supplied comment was not found as a top-level comment on the verified Page post.");
+	// Meta may omit author fields on an edge; try the exact member node, never
+	// infer identity from a caller-supplied ID or from the comment's text.
+	if (typeof comment.from?.id !== "string") {
+		const node = await social(input.comment_id, { fields: "id,from{id},parent{id},message" }, pageToken);
+		if (node.id === comment.id && node.message === comment.message && !node.parent)
+			comment = { ...comment, from: node.from };
+	}
+	if (typeof comment.from?.id !== "string" || !/^\d{1,30}$/.test(comment.from.id) || comment.from.id === input.page_id)
+		return skip("The comment belongs to the post, but its customer author could not be verified.");
 	const age = Date.now() - Date.parse(comment.created_time);
 	if (!Number.isFinite(age) || age < 0 || age > 72 * 60 * 60 * 1000)
 		return skip("Only comments from the past 72 hours are eligible for automatic replies.");
-	if (comment.comment_count !== 0 || comment.can_comment !== true)
+	if (!Number.isInteger(comment.comment_count) || comment.comment_count < 0 || comment.can_comment !== true)
 		return skip("The comment already has replies or Meta did not confirm that it can be answered.");
-	if (typeof comment.message !== "string" || !priceEnquiry(comment.message))
-		return skip("The comment is outside the automatic pricing reply rules.");
+	if (typeof comment.message !== "string") return skip("Comment text is unavailable.");
 
-	// A zero summary count alone does not verify an empty readable reply thread.
-	// Refuse preview and publication when the independent edge is unavailable,
-	// malformed, populated or advertises another page. Never reserve a write here.
+	// Permit a substantive answer after only our verified routing acknowledgement.
+	// Never duplicate an answer, a customer reply, an unknown author or a partial edge.
+	const routingAcknowledgements = new Set([
+		"Thanks! Please check Messenger to continue.",
+	]);
 	try {
-		const replies = await social(input.comment_id + "/comments", { fields: "id", limit: 1 }, pageToken);
-		if (!Array.isArray(replies.data) || replies.data.length !== 0 || replies.paging?.next)
-			return skip("An empty readable reply thread could not be verified.");
+		const replies = await social(input.comment_id + "/comments", { fields: "id,from{id},message", limit: 50 }, pageToken);
+		if (!Array.isArray(replies.data) || replies.paging?.next ||
+			replies.data.length !== comment.comment_count ||
+			replies.data.some((row: { from?: { id?: string }; message?: string }) =>
+				row.from?.id !== input.page_id || !routingAcknowledgements.has(row.message ?? "")))
+			return skip("The thread contains a response or cannot be independently verified; staff review required.");
 	} catch {
 		return skip("The reply thread could not be read; review before replying.");
 	}
@@ -107,17 +101,16 @@ export async function runFacebookPricingReply(
 		? "description" : "message";
 	const content = await social(input.post_id, { fields: contentField }, pageToken);
 	const caption = content[contentField];
-	const matches = typeof caption === "string" ? products.filter(product => product.pattern.test(caption)) : [];
-	if (matches.length !== 1) return skip("A single product could not be identified from the original post.");
-	const product = matches[0];
-	const message = "Hi! Our " + product.name + " outdoor blinds are made to measure. Enter your width and drop and choose your options to see your price here: https://online.blindmotion.com.au/" + product.path + "/";
-	if (input.action === "preview") return { outcome: "eligible", posted: false, message, publish_permission_reported: granted };
+	const answer = publicAnswer(comment.message, typeof caption === "string" ? caption : "");
+	if (!answer) return skip("This product question is uncertain, unsupported, or needs staff review.");
+	const message = answer.message;
+	if (input.action === "preview") return { outcome: "eligible", posted: false, answer_kind: answer.kind, message, publish_permission_reported: granted };
 
 	// Recheck immediately before claiming the write. Reservation is atomic across Worker
 	// isolates, including calls addressing the same parent via different post identifiers.
 	const latest = await social(input.comment_id, { fields: "id,message,comment_count,can_comment" }, pageToken);
 	if (latest.id !== input.comment_id || latest.message !== comment.message ||
-		latest.comment_count !== 0 || latest.can_comment !== true)
+		latest.comment_count !== comment.comment_count || latest.can_comment !== true)
 		return skip("The comment changed or received a reply before publication.");
 	if (!await ledger!.reserve())
 		return { outcome: "already_attempted", posted: false, reason: "Inspect the existing thread before any manual retry." };
@@ -149,3 +142,4 @@ export async function runFacebookPricingReply(
 		return { outcome: "unconfirmed", posted: true, reply_id: replyId };
 	}
 }
+
