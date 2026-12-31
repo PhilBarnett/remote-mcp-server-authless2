@@ -1,3 +1,4 @@
+import { isApprovedFacebookReplyRecovery } from "./tools/facebook-reply-recovery";
 import { readConnecteamPayroll, type ConnecteamPayrollEnv } from "./tools/connecteam-payroll";
 import { inspectInstagramInboxAccess } from "./tools/instagram-inbox-access";
 import { readCurtainGithubPullRequest } from "./tools/curtain-github-read";
@@ -8827,7 +8828,7 @@ function createServer() {
 					? bindings.FACEBOOK_REPLY_LEDGER?.getByName(args.page_id + ":" + args.comment_id.replace(/^\d+_/, ""))
 					: undefined;
 				const ledger = stub && {
-					reserve: () => stub.reserve(),
+					reserve: () => stub.reserve(isApprovedFacebookReplyRecovery(args)),
 					save: (replyId: string) => stub.save(replyId),
 				};
 				return toolResult(await runFacebookPricingReply(args, getMetaConfig(), token, ledger));
@@ -17381,11 +17382,19 @@ interface FacebookReplyBindings {
 // Each object is scoped to one Page and parent comment. The pending record remains
 // if execution stops after a publish attempt, so a retry cannot post twice.
 export class FacebookReplyLedger extends DurableObject {
-	reserve(): boolean {
+	reserve(approvedUnsentRecovery = false): boolean {
 		return this.ctx.storage.transactionSync(() => {
 			const sql = this.ctx.storage.sql;
 			sql.exec("CREATE TABLE IF NOT EXISTS reply (id INTEGER PRIMARY KEY, reply_id TEXT)");
-			return sql.exec("INSERT INTO reply (id) VALUES (1) ON CONFLICT DO NOTHING RETURNING id").toArray().length === 1;
+			if (sql.exec("INSERT INTO reply (id) VALUES (1) ON CONFLICT DO NOTHING RETURNING id").toArray().length === 1)
+				return true;
+			if (!approvedUnsentRecovery ||
+				sql.exec("SELECT reply_id FROM reply WHERE id = 1").toArray()[0]?.reply_id != null)
+				return false;
+			// Preserve the original attempt. The separately authorised recovery is
+			// an additional atomic, persistent, single-use reservation, never a reset.
+			sql.exec("CREATE TABLE IF NOT EXISTS confirmed_unsent_recovery (id INTEGER PRIMARY KEY)");
+			return sql.exec("INSERT INTO confirmed_unsent_recovery (id) VALUES (1) ON CONFLICT DO NOTHING RETURNING id").toArray().length === 1;
 		});
 	}
 
