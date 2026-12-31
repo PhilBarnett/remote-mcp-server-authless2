@@ -13,7 +13,7 @@ test('Anja gets the correct distinction between blind systems', () => {
  assert.match(publicAnswer(q, 'Straight Drop').message, /set fixing heights/);
  assert.match(publicAnswer(q, 'ZipGrip').message, /intermediate height/);
  assert.match(publicAnswer(q, 'Cable Guide').message, /intermediate height/);
- assert.equal(publicAnswer(q, 'Outdoor blinds'), null);
+ assert.match(publicAnswer(q, 'Outdoor blinds').message, /Cable Guide and ZipGrip/);
 });
 test('unclear product pricing asks a public clarifying question', () => {
  assert.equal(publicAnswer('How much?', 'Straight Drop and ZipGrip').kind, 'clarify_product');

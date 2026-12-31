@@ -64,15 +64,23 @@ export async function runFacebookPricingReply(
 	}
 	if (!comment || comment.parent)
 		return skip("The supplied comment was not found as a top-level comment on the verified Page post.");
-	// Meta may omit author fields on an edge; try the exact member node, never
-	// infer identity from a caller-supplied ID or from the comment's text.
-	if (typeof comment.from?.id !== "string") {
-		const node = await social(input.comment_id, { fields: "id,from{id},parent{id},message" }, pageToken);
-		if (node.id === comment.id && node.message === comment.message && !node.parent)
-			comment = { ...comment, from: node.from };
-	}
-	if (typeof comment.from?.id !== "string" || !/^\d{1,30}$/.test(comment.from.id) || comment.from.id === input.page_id)
-		return skip("The comment belongs to the post, but its customer author could not be verified.");
+	// Generic public facts/links need verified comment membership, not a
+	// customer's personal identity. Reject any positively identified Page author
+	// or malformed identity, and independently verify the exact current node.
+	const validPublicAuthor = (from: { id?: unknown } | null | undefined) =>
+		from == null || (typeof from.id === "string" && /^\d{1,30}$/.test(from.id) && from.id !== input.page_id);
+	if (!validPublicAuthor(comment.from))
+		return skip("The comment is Page-authored or has a malformed author identity.");
+	const node = await social(input.comment_id, {
+		fields: "id,from{id},parent{id},message,created_time,comment_count,can_comment",
+	}, pageToken);
+	if (node.id !== comment.id || node.parent || node.message !== comment.message ||
+		Date.parse(node.created_time) !== Date.parse(comment.created_time) ||
+		node.comment_count !== comment.comment_count || node.can_comment !== true ||
+		!validPublicAuthor(node.from) ||
+		(comment.from?.id && node.from?.id && comment.from.id !== node.from.id))
+		return skip("The current top-level comment could not be independently verified.");
+	const authorIdentity = node.from?.id || comment.from?.id ? "verified" : "unavailable";
 	const age = Date.now() - Date.parse(comment.created_time);
 	if (!Number.isFinite(age) || age < 0 || age > 72 * 60 * 60 * 1000)
 		return skip("Only comments from the past 72 hours are eligible for automatic replies.");
@@ -104,13 +112,14 @@ export async function runFacebookPricingReply(
 	const answer = publicAnswer(comment.message, typeof caption === "string" ? caption : "");
 	if (!answer) return skip("This product question is uncertain, unsupported, or needs staff review.");
 	const message = answer.message;
-	if (input.action === "preview") return { outcome: "eligible", posted: false, answer_kind: answer.kind, message, publish_permission_reported: granted };
+	if (input.action === "preview") return { outcome: "eligible", posted: false, answer_kind: answer.kind, author_identity: authorIdentity, message, publish_permission_reported: granted };
 
 	// Recheck immediately before claiming the write. Reservation is atomic across Worker
 	// isolates, including calls addressing the same parent via different post identifiers.
-	const latest = await social(input.comment_id, { fields: "id,message,comment_count,can_comment" }, pageToken);
+	const latest = await social(input.comment_id, { fields: "id,message,comment_count,can_comment,from{id},parent{id}" }, pageToken);
 	if (latest.id !== input.comment_id || latest.message !== comment.message ||
-		latest.comment_count !== comment.comment_count || latest.can_comment !== true)
+		latest.comment_count !== comment.comment_count || latest.can_comment !== true || latest.parent ||
+		!validPublicAuthor(latest.from) || (comment.from?.id && latest.from?.id && comment.from.id !== latest.from.id))
 		return skip("The comment changed or received a reply before publication.");
 	// A same-count replacement can hide a new staff answer. Re-read immediately
 	// before reservation; never publish over a changed or unverifiable thread.
@@ -150,7 +159,7 @@ export async function runFacebookPricingReply(
 		const reply = await social(replyId, { fields: "id,from{id},parent{id},message,permalink_url" }, pageToken);
 		const verified = reply.id === replyId && reply.from?.id === input.page_id &&
 			reply.parent?.id === input.comment_id && reply.message === message;
-		return { outcome: verified ? "published" : "unconfirmed", posted: true, reply_id: replyId, permalink: verified ? reply.permalink_url ?? null : null };
+		return { outcome: verified ? "published" : "unconfirmed", posted: true, answer_kind: answer.kind, author_identity: authorIdentity, reply_id: replyId, permalink: verified ? reply.permalink_url ?? null : null };
 	} catch {
 		return { outcome: "unconfirmed", posted: true, reply_id: replyId };
 	}
