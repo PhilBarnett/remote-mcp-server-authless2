@@ -112,6 +112,19 @@ export async function runFacebookPricingReply(
 	if (latest.id !== input.comment_id || latest.message !== comment.message ||
 		latest.comment_count !== comment.comment_count || latest.can_comment !== true)
 		return skip("The comment changed or received a reply before publication.");
+	// A same-count replacement can hide a new staff answer. Re-read immediately
+	// before reservation; never publish over a changed or unverifiable thread.
+	try {
+		const currentReplies = await social(input.comment_id + "/comments", { fields: "id,from{id},message", limit: 50 }, pageToken);
+		if (!Array.isArray(currentReplies.data) || currentReplies.paging?.next ||
+			currentReplies.data.length !== comment.comment_count ||
+			currentReplies.data.some((row: { id?: string; from?: { id?: string }; message?: string }) =>
+				typeof row.id !== "string" || !graphId.safeParse(row.id).success ||
+				row.from?.id !== input.page_id || !routingAcknowledgements.has(row.message ?? "")))
+			return skip("The reply thread changed or could not be independently verified immediately before publication.");
+	} catch {
+		return skip("The reply thread could not be independently rechecked; review before replying.");
+	}
 	if (!await ledger!.reserve())
 		return { outcome: "already_attempted", posted: false, reason: "Inspect the existing thread before any manual retry." };
 
