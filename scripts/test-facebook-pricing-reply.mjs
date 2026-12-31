@@ -24,10 +24,11 @@ const comment = {
 	can_comment: true, created_time: new Date(Date.now() - 60_000).toISOString(),
 };
 
-function setup({ granted = true, found = comment, latest = found, caption = "Straight Drop Outdoor Blinds", failure = false, owner = pageId, replyEdge = { data: [] }, replyReadFailure = false } = {}) {
+function setup({ granted = true, found = comment, latest = found, caption = "Straight Drop Outdoor Blinds", failure = false, owner = pageId, replyEdge = { data: [] }, replyReadFailure = false, finalReplyEdge, finalReplyReadFailure = false } = {}) {
 	const writes = [];
 	let reserved = false;
 	let saved;
+	let replyReads = 0;
 	const ledger = {
 		async reserve() {
 			if (reserved) return false;
@@ -59,8 +60,9 @@ function setup({ granted = true, found = comment, latest = found, caption = "Str
 			return Response.json({ id: postId, from: { id: owner }, permalink_url: "https://www.facebook.com/reel/" + postId + "/", description: caption });
 		}
 		if (path === commentId + "/comments") {
-			if (replyReadFailure) throw new Error("Reply read unavailable");
-			return Response.json(replyEdge);
+			replyReads++;
+			if (replyReadFailure || (replyReads > 1 && finalReplyReadFailure)) throw new Error("Reply read unavailable");
+			return Response.json(replyReads > 1 && finalReplyEdge !== undefined ? finalReplyEdge : replyEdge);
 		}
 		if (path === commentId) return Response.json(latest);
 		if (path === replyId) {
@@ -114,7 +116,6 @@ test("skips missing permission, mismatched ownership, replies, changed text and 
 		{ latest: { ...comment, comment_count: 1 } },
 		{ latest: { ...comment, message: "Changed" } },
 		{ found: { ...comment, message: "How much, and can you check my existing order?" } },
-		{ caption: "Straight Drop or ZipGrip" },
 	]) {
 		const mock = setup(options);
 		assert.equal((await mock.run()).outcome, "review");
@@ -154,4 +155,50 @@ test("requires an independently readable empty reply edge before preview or publ
 		assert.equal(mock.reserved(), false);
 		assert.equal(mock.saved(), undefined);
 	}
+});
+
+
+
+test("publishes a substantive answer to a supported product question", async () => {
+ const mock = setup({found: {...comment, message: "Can they be wound to half way down and then stay there?"}});
+ assert.equal((await mock.run()).outcome, "published");
+ assert.match(mock.writes[0], /set fixing heights/);
+});
+
+test("upgrades only a verified Page routing acknowledgement", async () => {
+ const found = {...comment, comment_count: 1};
+ const ack = {id: "99", from: {id: pageId}, message: "Thanks! Please check Messenger to continue."};
+ const mock = setup({found, replyEdge: {data: [ack]}});
+ assert.equal((await mock.run()).outcome, "published");
+ for (const row of [{...ack, from: null}, {...ack, from: {id:"1234"}}, {...ack, message:"Here is your answer"}]) {
+  const blocked = setup({found, replyEdge: {data:[row]}});
+  assert.equal((await blocked.run()).outcome, "review");
+  assert.equal(blocked.reserved(), false);
+ }
+});
+
+test("same-count replacement with a substantive staff answer refuses before reservation", async () => {
+ const found = {...comment, comment_count: 1};
+ const ack = {id: "99", from: {id: pageId}, message: "Thanks! Please check Messenger to continue."};
+ const mock = setup({found, replyEdge: {data:[ack]}, finalReplyEdge: {data:[{...ack, id:"100", message:"Your price is available here."}]}});
+ assert.equal((await mock.run()).outcome, "review");
+ assert.equal(mock.reserved(), false);
+ assert.equal(mock.writes.length, 0);
+});
+test("final reply verification fails closed before reservation for unknown, partial or unreadable threads", async () => {
+ const found = {...comment, comment_count: 1};
+ const ack = {id: "99", from: {id: pageId}, message: "Thanks! Please check Messenger to continue."};
+ for (const options of [
+  {finalReplyEdge: {data:[{...ack, from:null}]}},
+  {finalReplyEdge: {data:[{...ack, id:undefined}]}},
+  {finalReplyEdge: {data:[{...ack, id:"not-an-id"}]}},
+  {finalReplyEdge: {data:[ack], paging:{next:"next"}}},
+  {finalReplyEdge: {data:[]}},
+  {finalReplyReadFailure:true},
+ ]) {
+  const mock=setup({found,replyEdge:{data:[ack]},...options});
+  assert.equal((await mock.run()).outcome, "review");
+  assert.equal(mock.reserved(), false);
+  assert.equal(mock.writes.length, 0);
+ }
 });
