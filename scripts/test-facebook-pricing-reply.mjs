@@ -123,8 +123,8 @@ test("skips missing permission, mismatched ownership, replies, changed text and 
 	}
 });
 
-test("refuses unknown, malformed and Page author identities before preview or publication", async () => {
- for (const from of [undefined, null, {}, { id: "" }, { id: "abc" }, { id: 123 }, { id: pageId }]) {
+test("refuses malformed and Page author identities before preview or publication", async () => {
+ for (const from of [{}, { id: "" }, { id: "abc" }, { id: 123 }, { id: pageId }]) {
   const mock = setup({ found: { ...comment, from } });
   for (const action of ["preview", "publish"]) {
    const result = await mock.run(action);
@@ -201,4 +201,46 @@ test("final reply verification fails closed before reservation for unknown, part
   assert.equal(mock.reserved(), false);
   assert.equal(mock.writes.length, 0);
  }
+});
+
+test("withheld personal identity does not block verified non-personal public help", async () => {
+ for (const from of [undefined,null]) {
+  const mock=setup({found:{...comment,from}});
+  const preview=await mock.run("preview");
+  assert.equal(preview.outcome,"eligible");
+  assert.equal(preview.author_identity,"unavailable");
+  assert.equal(mock.writes.length,0);
+  assert.equal((await mock.run()).outcome,"published");
+  assert.equal(mock.writes.length,1);
+ }
+});
+test("withheld identity still requires exact current membership, text, timestamp and top-level shape", async () => {
+ const found={...comment,from:null};
+ for(const latest of [
+  {...found,id:"999"}, {...found,message:"Changed"}, {...found,created_time:"2020-01-01T00:00:00Z"},
+  {...found,parent:{id:"123"}}, {...found,from:{id:pageId}}, {...found,can_comment:false}
+ ]) {
+  const mock=setup({found,latest});
+  assert.equal((await mock.run("preview")).outcome,"review");
+  assert.equal((await mock.run()).outcome,"review");
+  assert.equal(mock.writes.length,0);
+  assert.equal(mock.reserved(),false);
+ }
+});
+test("withheld root identity never permits an unverified reply or wrong Page owner", async () => {
+ const found={...comment,from:null};
+ for(const options of [
+  {owner:"999"},
+  {found:{...found,comment_count:1},replyEdge:{data:[{id:"99",from:null,message:"Thanks! Please check Messenger to continue."}]}},
+ ]) {
+  const mock=setup({found,...options});
+  assert.equal((await mock.run()).outcome,"review");
+  assert.equal(mock.writes.length,0);
+ }
+});
+test("Anja receives an accurate comparison when the post does not identify a system", async () => {
+ const mock=setup({found:{...comment,from:null,message:"Can they be wound to half way down and then stay there?"},caption:"Free outdoor blind fabric samples"});
+ assert.equal((await mock.run()).outcome,"published");
+ assert.match(mock.writes[0],/Cable Guide and ZipGrip/);
+ assert.match(mock.writes[0],/Straight Drop.*set fixing heights/);
 });

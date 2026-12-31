@@ -23,6 +23,10 @@ export function publicAnswer(message: string, caption: string) {
 			: "Hi! Are you after Straight Drop blinds with open sides and bottom clips, Cable Guide blinds, or ZipGrip blinds with side tracks? You can compare them here: https://online.blindmotion.com.au/outdoor-blinds/",
 	};
 	const height = /^(?:can|could) (?:they|these|the blinds|your blinds) (?:be (?:wound|stopped|left)|stop)(?: to| at)? (?:half ?way(?: down)?|any height)(?: and (?:then )?stay there)?[?.! ]*$/i;
+	if (height.test(text) && !product) return {
+		kind: "product_answer",
+		message: "Hi! Cable Guide and ZipGrip blinds can stop at intermediate heights. Straight Drop blinds need to be clipped and tensioned at set fixing heights. Which system are you considering? You can compare them here: https://online.blindmotion.com.au/outdoor-blinds/",
+	};
 	if (height.test(text) && product) return {
 		kind: "product_answer",
 		message: product.name === "Straight Drop"
