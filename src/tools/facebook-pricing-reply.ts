@@ -142,17 +142,25 @@ export async function runFacebookPricingReply(
 	try {
 		const response = await fetcher(url, {
 			method: "POST",
-			redirect: "error",
+			redirect: "manual",
 			headers: { Authorization: "Bearer " + pageToken, Accept: "application/json" },
 			body: new URLSearchParams({ message }),
 			signal: AbortSignal.timeout(15000),
 		});
+		// Do not follow redirects with the Page credential. Manual mode is supported
+		// by the deployed compatibility date; redirect:error is not.
+		if (response.status >= 300 && response.status < 400) {
+			await response.body?.cancel();
+			return { outcome: "unconfirmed", posted: null, failure_stage: "redirect_response", http_status: response.status };
+		}
 		const result = await response.json() as { id?: unknown; error?: { code?: unknown } };
 		if (!response.ok || result.error || typeof result.id !== "string" || !graphId.safeParse(result.id).success)
 			return { outcome: "unconfirmed", posted: null, meta_code: Number.isInteger(result.error?.code) ? result.error?.code : null };
 		replyId = result.id;
-	} catch {
-		return { outcome: "unconfirmed", posted: null };
+	} catch (error) {
+		const kind = error instanceof Error && ["TypeError", "SyntaxError", "AbortError", "TimeoutError"].includes(error.name)
+			? error.name : "unclassified";
+		return { outcome: "unconfirmed", posted: null, failure_stage: "transport_or_response", error_kind: kind };
 	}
 	try {
 		await ledger!.save(replyId);
