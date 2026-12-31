@@ -50,7 +50,7 @@ function setup({ granted = true, found = comment, latest = found, caption = "Str
 		assert.equal(options.headers.Authorization, "Bearer page-token");
 		if (options.method === "POST") {
 			assert.equal(path, commentId + "/comments");
-			assert.equal(options.redirect, "error");
+			assert.equal(options.redirect, "manual");
 			writes.push(options.body.get("message"));
 			if (failure) throw new Error("Uncertain write");
 			return Response.json({ id: replyId });
