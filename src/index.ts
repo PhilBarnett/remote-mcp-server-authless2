@@ -3475,6 +3475,12 @@ const googleAdsCampaignChangeSchema = z.object({
 			z.discriminatedUnion("action", [
 				googleExactBudgetSchema,
 				z.object({
+					action: z.literal("ENABLE_ZIPGRIP_CAMPAIGN"),
+					campaign_id: z.literal("24223451940"),
+					expected_campaign_name: z.literal("BM Online PMax — ZipGrip"),
+					expected_daily_budget_aud: z.literal(30),
+				}).strict(),
+				z.object({
 					action: z.literal("PAUSE_CAMPAIGN"),
 					campaign_id: z.string().regex(/^\d{1,20}$/),
 					expected_campaign_name: z.string().trim().min(1).max(255),
@@ -3597,6 +3603,51 @@ async function verifyPmaxImageSwap(planned: any, afterWrite: boolean) {
 		new_link: newLinks[0]?.assetGroupAsset?.resourceName ?? null };
 }
 
+// Exact, user-authorised restart of the existing ZipGrip campaign. This is
+// intentionally a status-only operation; it must not expand to other campaigns.
+async function readZipGripRestart(expectedStatus: "PAUSED" | "ENABLED") {
+	const customerId = getGoogleAdsConfig().customerId;
+	if (customerId !== "6610097637") throw new Error("Unexpected ZipGrip customer.");
+	const campaignId = "24223451940";
+	const campaignName = "BM Online PMax — ZipGrip";
+	const checked = await prepareExactBudget(googleAdsSearch, customerId, {
+		action: "SET_DAILY_BUDGET_AUD", budget_id: "15856078709",
+		expected_budget_name: campaignName, expected_current_daily_budget_aud: 30,
+		new_daily_budget_aud: 30, expected_member_campaigns: [{campaign_id: campaignId, expected_campaign_name: campaignName}],
+	});
+	const budget = checked.planned.budget;
+	if (checked.operations.length || budget.explicitly_shared || budget.members.length !== 1 || budget.members[0].status !== expectedStatus) {
+		throw new Error("ZipGrip budget, membership or campaign status differs from the approved A$30/day restart.");
+	}
+	const state = await getProductPmaxAssetState({
+		productId: 1301, expectedProductName: "Zip Sided Outdoor Blinds", campaignLabel: "ZipGrip",
+		campaignId, assetGroupId: "6745778074", requirePaused: false, allowExistingZipGrip: true,
+	});
+	if (state.campaign.status !== expectedStatus || state.asset_group.name !== "ZipGrip blinds" ||
+		state.asset_group.status !== "ENABLED" || !state.minimum_complete || !state.brand_guidelines_enabled) {
+		throw new Error("ZipGrip campaign/asset group or minimum coverage changed.");
+	}
+	const active = state.asset_group_assets.filter((r: any) => r.assetGroupAsset?.status === "ENABLED");
+	const brands = state.campaign_brand_assets.filter((r: any) => r.campaignAsset?.status === "ENABLED");
+	const expectedVideos = ["452593033082", "452763438246", "452763677106"];
+	if (!expectedVideos.every(id => active.some((r: any) =>
+		String(r.asset?.id) === id && r.assetGroupAsset.fieldType === "YOUTUBE_VIDEO" &&
+		r.assetGroupAsset.policySummary?.approvalStatus === "APPROVED")) ||
+		!active.some((r: any) => String(r.asset?.id) === "452674220798" && r.assetGroupAsset.fieldType === "MARKETING_IMAGE") ||
+		!brands.some((r: any) => String(r.asset?.id) === "452674196750" && r.campaignAsset.fieldType === "LANDSCAPE_LOGO") ||
+		!["452674193243","452674196756","452674220816","452674220885","452674220975","452843198544"].every(id =>
+			brands.some((r: any) => String(r.asset?.id) === id && r.campaignAsset.fieldType === "SITELINK"))) {
+		throw new Error("The approved Koolewong videos or repaired image, logo or relevant sitelinks are not linked as expected.");
+	}
+	const links = [...state.asset_group_assets.map((r: any) => r.assetGroupAsset),
+		...state.campaign_brand_assets.map((r: any) => r.campaignAsset)]
+		.map((r: any) => String(r.resourceName) + "|" + String(r.status)).sort();
+	return { campaign: {id: campaignId, name: campaignName, resource_name: state.campaign.resourceName,
+		status: expectedStatus, advertising_channel_type: state.campaign.advertisingChannelType},
+		budget, asset_group: {resource_name: state.asset_group.resourceName, status: state.asset_group.status,
+			final_urls: state.asset_group.finalUrls}, links };
+}
+
 async function buildGoogleAdsCampaignChangePlan(
 	input: z.infer<typeof googleAdsCampaignChangeSchema>,
 ) {
@@ -3619,6 +3670,19 @@ async function buildGoogleAdsCampaignChangePlan(
 			);
 		}
 		seenCampaignIds.add(change.campaign_id);
+		if (change.action === "ENABLE_ZIPGRIP_CAMPAIGN") {
+			if (input.changes.length !== 1) throw new Error("The ZipGrip restart must be the only change.");
+			const before = await readZipGripRestart("PAUSED");
+			const operation = (status: "ENABLED" | "PAUSED") => ({ campaignOperation: {
+				update: { resourceName: before.campaign.resource_name, status }, updateMask: "status",
+			} });
+			mutateOperations.push(operation("ENABLED"));
+			rollbackOperations.push(operation("PAUSED"));
+			plannedChanges.push({ action: change.action, campaign: before.campaign, budget: before.budget,
+				asset_group: before.asset_group, links: before.links, before_status: "PAUSED", after_status: "ENABLED",
+				before_daily_budget_aud: 30, after_daily_budget_aud: 30, mutation_required: true });
+			continue;
+		}
 		const snapshot = await getGoogleAdsCampaignControlSnapshot(
 			change.campaign_id,
 			change.expected_campaign_name,
@@ -3811,6 +3875,18 @@ async function verifyGoogleAdsCampaignChangePlan(
 	for (const planned of plannedChanges) {
 		if (planned.action === "SET_DAILY_BUDGET_AUD") {
 			verifiedChanges.push(await verifyExactBudget(googleAdsSearch, getGoogleAdsConfig().customerId, planned, afterWrite));
+			continue;
+		}
+		if (planned.action === "ENABLE_ZIPGRIP_CAMPAIGN") {
+			const expectedStatus = afterWrite ? "ENABLED" : "PAUSED";
+			const live = await readZipGripRestart(expectedStatus);
+			const expected = {
+				campaign: {...planned.campaign, status: expectedStatus},
+				budget: {...planned.budget, members: planned.budget.members.map((m: any) => ({...m, status: expectedStatus}))},
+				asset_group: planned.asset_group, links: planned.links,
+			};
+			if (JSON.stringify(live) !== JSON.stringify(expected)) throw new Error("ZipGrip restart read-back differs from approved state.");
+			verifiedChanges.push(live);
 			continue;
 		}
 		const snapshot = await getGoogleAdsCampaignControlSnapshot(
@@ -10726,7 +10802,7 @@ function createServer() {
 		"preview_google_ads_campaign_changes",
 		{
 			description:
-				"Preview Google campaign controls, exact DAILY budget increases/decreases (shared or individual), or one PMax image replacement. SET_DAILY_BUDGET_AUD requires budget ID/name, exact current/new AUD amounts (0.01–500), and the complete expected member campaign ID/name list from budget_diagnostics. Shows all affected members; hash locks live state and runs validateOnly. Legacy percentage increases remain capped at 25% and non-shared only.",
+				"Preview Google campaign controls, including exact previously approved ZipGrip A$30/day restart, exact DAILY budget increases/decreases (shared or individual), or one PMax image replacement. SET_DAILY_BUDGET_AUD requires budget ID/name, exact current/new AUD amounts (0.01–500), and the complete expected member campaign ID/name list from budget_diagnostics. Shows all affected members; hash locks live state and runs validateOnly. Legacy percentage increases remain capped at 25% and non-shared only.",
 			inputSchema: googleAdsCampaignChangeSchema,
 		},
 		async (args) => {
@@ -10744,7 +10820,7 @@ function createServer() {
 					plan_sha256: plan.planSha256,
 					confirmation_required: GOOGLE_ADS_CAMPAIGN_CHANGE_CONFIRMATION,
 					guardrails: {
-						activation_supported: false,
+						activation_supported: "Exact previously approved ZipGrip A$30/day restart only",
 						exact_aud_budget_decrease_supported: true,
 						legacy_percentage_increase_maximum: 25,
 						exact_aud_change_percentage_cap: null,
@@ -10765,7 +10841,7 @@ function createServer() {
 		"apply_google_ads_campaign_changes_guarded",
 		{
 			description:
-				"Apply an explicitly approved hash-locked Google preview, including exact shared or individual DAILY budget increases/decreases. Rechecks amount and complete membership before writing, validates atomically, verifies afterward and attempts rollback on verification failure. Changes only the previewed fields; no bidding or targeting changes.",
+				"Apply an explicitly approved hash-locked Google preview, including the exact ZipGrip A$30/day status-only restart or exact shared or individual DAILY budget increases/decreases. Rechecks amount and complete membership before writing, validates atomically, verifies afterward and attempts rollback on verification failure. Changes only the previewed fields; no bidding or targeting changes.",
 			inputSchema: googleAdsCampaignChangeSchema.extend({
 				expected_plan_sha256: z.string().regex(/^[0-9a-f]{64}$/),
 				confirmation: z.literal(GOOGLE_ADS_CAMPAIGN_CHANGE_CONFIRMATION),
@@ -10800,6 +10876,8 @@ function createServer() {
 				for (const exact of plan.plannedChanges.filter((c: any) => c.action === "SET_DAILY_BUDGET_AUD")) {
 					await verifyExactBudget(googleAdsSearch, plan.customerId, exact, false);
 				}
+				const activation = plan.plannedChanges.filter((c: any) => c.action === "ENABLE_ZIPGRIP_CAMPAIGN");
+				if (activation.length) await verifyGoogleAdsCampaignChangePlan(activation, false);
 				let mutationReturned = false;
 				try {
 					await googleAdsMutate(plan.mutateOperations, false);
