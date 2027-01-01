@@ -3475,6 +3475,20 @@ const googleAdsCampaignChangeSchema = z.object({
 			z.discriminatedUnion("action", [
 				googleExactBudgetSchema,
 				z.object({
+					action: z.literal("SET_CAMPAIGN_STATUS"),
+					campaign_id: z.string().regex(/^\d{1,20}$/),
+					expected_campaign_name: z.string().trim().min(1).max(255),
+					expected_current_status: z.enum(["ENABLED", "PAUSED"]),
+					new_status: z.enum(["ENABLED", "PAUSED"]),
+					budget_id: z.string().regex(/^\d{1,20}$/),
+					expected_budget_name: z.string().trim().min(1).max(255),
+					expected_daily_budget_aud: z.number().finite().min(0.01).max(500).multipleOf(0.01),
+					expected_member_campaigns: z.array(z.object({
+						campaign_id: z.string().regex(/^\d{1,20}$/),
+						expected_campaign_name: z.string().min(1).max(255),
+					}).strict()).min(1).max(2000),
+				}).strict(),
+				z.object({
 					action: z.literal("ENABLE_ZIPGRIP_CAMPAIGN"),
 					campaign_id: z.literal("24223451940"),
 					expected_campaign_name: z.literal("BM Online PMax — ZipGrip"),
@@ -3605,6 +3619,42 @@ async function verifyPmaxImageSwap(planned: any, afterWrite: boolean) {
 
 // Exact, user-authorised restart of the existing ZipGrip campaign. This is
 // intentionally a status-only operation; it must not expand to other campaigns.
+// General existing-campaign status control. Exact budget, all members and
+// current identities are checked even though the budget itself is not written.
+async function readGoogleCampaignStatusControl(change: any, expectedStatus: "PAUSED" | "ENABLED") {
+	const customerId = getGoogleAdsConfig().customerId;
+	if (customerId !== "6610097637") throw new Error("Unexpected Blindmotion Google Ads customer.");
+	const check = await prepareExactBudget(googleAdsSearch, customerId, {
+		action:"SET_DAILY_BUDGET_AUD", budget_id:change.budget_id, expected_budget_name:change.expected_budget_name,
+		expected_current_daily_budget_aud:change.expected_daily_budget_aud, new_daily_budget_aud:change.expected_daily_budget_aud,
+		expected_member_campaigns:change.expected_member_campaigns,
+	});
+	const budget = check.planned.budget;
+	const member = budget.members.find((m: any) => m.campaign_id === change.campaign_id);
+	if (check.operations.length || member?.expected_campaign_name !== change.expected_campaign_name || member?.status !== expectedStatus) {
+		throw new Error("Selected campaign or expected status differs from exact budget membership.");
+	}
+	const snap = await getGoogleAdsCampaignControlSnapshot(change.campaign_id, change.expected_campaign_name);
+	if (snap.campaign.status !== expectedStatus || snap.budget?.resource_name !== budget.resource_name ||
+		snap.budget?.amount_micros !== budget.amount_micros) throw new Error("Campaign control and budget snapshots disagree.");
+	// Resuming a parent does not implicitly change children. Capture their actual
+	// status and refuse to resume a parent lacking any enabled child.
+	const childResource = snap.campaign.advertising_channel_type === "PERFORMANCE_MAX" ? "asset_group" : "ad_group";
+	const childField = childResource === "asset_group" ? "assetGroup" : "adGroup";
+	const rows = await googleAdsSearch("SELECT campaign.id, " + childResource + ".id, " + childResource + ".resource_name, " +
+		childResource + ".status FROM " + childResource + " WHERE campaign.id = " + change.campaign_id +
+		" AND " + childResource + ".status != 'REMOVED' LIMIT 1001");
+	if (rows.length >= 1001) throw new Error("Child status coverage truncated; cannot verify complete scope.");
+	const children = rows.map((r: any) => ({resource_name:String(r[childField]?.resourceName),status:String(r[childField]?.status)}))
+		.sort((a,b) => a.resource_name.localeCompare(b.resource_name));
+	if (children.some(x => !x.resource_name.startsWith("customers/" + customerId + "/") || !["PAUSED","ENABLED"].includes(x.status)) ||
+		new Set(children.map(x=>x.resource_name)).size !== children.length) throw new Error("Child identity or status could not be verified.");
+	if (change.new_status === "ENABLED" && !children.some(x=>x.status==="ENABLED")) {
+		throw new Error("No enabled child; launch/readiness must be resolved before enabling the parent.");
+	}
+	return {campaign:snap.campaign,budget,children};
+}
+
 async function readZipGripRestart(expectedStatus: "PAUSED" | "ENABLED") {
 	const customerId = getGoogleAdsConfig().customerId;
 	if (customerId !== "6610097637") throw new Error("Unexpected ZipGrip customer.");
@@ -3670,6 +3720,19 @@ async function buildGoogleAdsCampaignChangePlan(
 			);
 		}
 		seenCampaignIds.add(change.campaign_id);
+		if (change.action === "SET_CAMPAIGN_STATUS") {
+			if (input.changes.length !== 1) throw new Error("A status change must be the only change in its plan.");
+			if (change.expected_current_status === change.new_status) throw new Error("Status change must be a transition.");
+			const before = await readGoogleCampaignStatusControl(change, change.expected_current_status);
+			const operation = (status: string) => ({ campaignOperation: {
+				update:{resourceName:before.campaign.resource_name,status},updateMask:"status",
+			}});
+			mutateOperations.push(operation(change.new_status));
+			rollbackOperations.push(operation(change.expected_current_status));
+			plannedChanges.push({action:change.action,requested:change,...before,before_status:change.expected_current_status,after_status:change.new_status,
+				before_daily_budget_aud:change.expected_daily_budget_aud,after_daily_budget_aud:change.expected_daily_budget_aud,mutation_required:true});
+			continue;
+		}
 		if (change.action === "ENABLE_ZIPGRIP_CAMPAIGN") {
 			if (input.changes.length !== 1) throw new Error("The ZipGrip restart must be the only change.");
 			const before = await readZipGripRestart("PAUSED");
@@ -3876,6 +3939,15 @@ async function verifyGoogleAdsCampaignChangePlan(
 		if (planned.action === "SET_DAILY_BUDGET_AUD") {
 			verifiedChanges.push(await verifyExactBudget(googleAdsSearch, getGoogleAdsConfig().customerId, planned, afterWrite));
 			continue;
+		}
+		if (planned.action === "SET_CAMPAIGN_STATUS") {
+			const status = afterWrite ? planned.after_status : planned.before_status;
+			const live = await readGoogleCampaignStatusControl(planned.requested,status);
+			const expected = {campaign:{...planned.campaign,status},budget:{...planned.budget,members:planned.budget.members.map((m: any)=>({
+				...m,status:m.campaign_id===planned.campaign.id?status:m.status,
+			}))},children:planned.children};
+			if (JSON.stringify(live) !== JSON.stringify(expected)) throw new Error("Campaign status, budget or children differ from approved state.");
+			verifiedChanges.push(live);continue;
 		}
 		if (planned.action === "ENABLE_ZIPGRIP_CAMPAIGN") {
 			const expectedStatus = afterWrite ? "ENABLED" : "PAUSED";
@@ -10203,6 +10275,75 @@ function createServer() {
 		},
 	);
 
+	// Account-wide read-only inventory, history and measurement diagnostics.
+	// Keep this in the existing performance tool so tool-count and ownership
+	// limits are unchanged; no arbitrary GAQL or mutation payload accepted.
+	const readGoogleAdsOperationsDiagnostic = async (args: any) => {
+		const {start_date,end_date,operations_diagnostic:diag}=args;
+		const customerId=getGoogleAdsConfig().customerId;
+		const account=await googleAdsSearch("SELECT customer.id, customer.currency_code, customer.time_zone FROM customer");
+		if(customerId!=="6610097637" || account.length!==1 || String(account[0].customer?.id)!==customerId ||
+			account[0].customer?.currencyCode!=="AUD") throw new Error("Expected verified Blindmotion AUD customer.");
+		const base={read_only:true,customer_id:customerId,currency:"AUD",timezone:account[0].customer.timeZone??null,action:diag.action};
+		if(diag.action==="campaign_inventory"){
+			const rows=await googleAdsSearch("SELECT campaign.id, campaign.resource_name, campaign.name, campaign.status, campaign.advertising_channel_type, campaign.primary_status, campaign.primary_status_reasons, campaign.bidding_strategy_type, campaign.campaign_budget, campaign_budget.id, campaign_budget.name, campaign_budget.amount_micros, campaign_budget.explicitly_shared FROM campaign WHERE campaign.status != 'REMOVED' ORDER BY campaign.id LIMIT 1001");
+			return {...base,coverage_complete:rows.length<1001,data:rows.slice(0,1000),returned_count:Math.min(rows.length,1000),note:"Current configured state; no historical spend inference."};
+		}
+		if(diag.action==="change_history"){
+			const days=(Date.parse(end_date)-Date.parse(start_date))/86400000;
+			if(!Number.isFinite(days)||days<0||days>=30)throw new Error("Change-event window must be 1–30 inclusive dates within the last 30 days.");
+			const rows=await googleAdsSearch("SELECT change_event.resource_name, change_event.change_date_time, change_event.change_resource_name, change_event.client_type, change_event.change_resource_type, change_event.old_resource, change_event.new_resource, change_event.resource_change_operation, change_event.changed_fields FROM change_event WHERE change_event.change_date_time >= '"+start_date+" 00:00:00' AND change_event.change_date_time <= '"+end_date+" 23:59:59' ORDER BY change_event.change_date_time DESC LIMIT 1001");
+			return {...base,start_date,end_date,coverage_complete:rows.length<1001,data:rows.slice(0,1000),returned_count:Math.min(rows.length,1000),note:"Google Change Event only covers past 30 days and may omit some UI history; a truncated read is incomplete and should be narrowed by date. User email is not retrieved."};
+		}
+		if(diag.action==="conversion_actions"){
+			const rows=await googleAdsSearch("SELECT conversion_action.id, conversion_action.resource_name, conversion_action.name, conversion_action.status, conversion_action.type, conversion_action.category, conversion_action.primary_for_goal, conversion_action.counting_type, conversion_action.value_settings.default_value, conversion_action.value_settings.default_currency_code, conversion_action.value_settings.always_use_default_value, conversion_action.click_through_lookback_window_days, conversion_action.view_through_lookback_window_days FROM conversion_action WHERE conversion_action.status != 'REMOVED' ORDER BY conversion_action.id LIMIT 501");
+			return {...base,coverage_complete:rows.length<501,data:rows.slice(0,500),returned_count:Math.min(rows.length,500),note:"Configured conversion action fields only; not proof that purchase values/events are correct or incrementally attributed."};
+		}
+		if(diag.action!=="pmax_inventory")throw new Error("Unsupported diagnostic.");
+		if(diag.include_assets && !diag.asset_group_id)throw new Error("Detailed asset rows require one exact asset group ID.");
+		if(diag.asset_group_id && !diag.campaign_id)throw new Error("One exact asset group requires its parent campaign ID.");
+		const campaignFilter=diag.campaign_id?" AND campaign.id = "+diag.campaign_id:"";
+		const groupFilter=diag.asset_group_id?" AND asset_group.id = "+diag.asset_group_id:"";
+		const groupRows=await googleAdsSearch("SELECT campaign.id, campaign.resource_name, campaign.name, campaign.status, campaign.advertising_channel_type, campaign.brand_guidelines_enabled, asset_group.id, asset_group.resource_name, asset_group.name, asset_group.status, asset_group.final_urls, asset_group.ad_strength, asset_group.primary_status, asset_group.primary_status_reasons FROM asset_group WHERE campaign.advertising_channel_type = 'PERFORMANCE_MAX' AND campaign.status != 'REMOVED' AND asset_group.status != 'REMOVED'"+campaignFilter+groupFilter+" ORDER BY campaign.id, asset_group.id LIMIT 201");
+		const groups=groupRows.slice(0,200);
+		if(diag.asset_group_id && (groups.length!==1 || String(groups[0].assetGroup?.id)!==diag.asset_group_id || String(groups[0].campaign?.id)!==diag.campaign_id))throw new Error("Exact asset-group/parent identity does not match.");
+		const groupIds=groups.map(r=>String(r.assetGroup?.id));
+		const campaignIds=[...new Set(groups.map(r=>String(r.campaign?.id)))];
+		if([...groupIds,...campaignIds].some(id=>!/^\d{1,20}$/.test(id))||
+			new Set(groupIds).size!==groupIds.length||groups.some(r=>r.assetGroup?.resourceName!=="customers/"+customerId+"/assetGroups/"+r.assetGroup?.id||r.campaign?.resourceName!=="customers/"+customerId+"/campaigns/"+r.campaign?.id))throw new Error("Unexpected asset-group identities.");
+		const [groupLinks,campaignLinks,accountLinks]=await Promise.all([
+			groupIds.length?googleAdsSearch("SELECT asset_group.id, asset_group_asset.resource_name, asset_group_asset.field_type, asset_group_asset.status, asset_group_asset.source, asset_group_asset.primary_status, asset_group_asset.primary_status_reasons, asset_group_asset.policy_summary.review_status, asset_group_asset.policy_summary.approval_status, asset.id, asset.name, asset.type, asset.text_asset.text, asset.image_asset.full_size.width_pixels, asset.image_asset.full_size.height_pixels, asset.youtube_video_asset.youtube_video_id, asset.youtube_video_asset.youtube_video_title FROM asset_group_asset WHERE asset_group.id IN ("+groupIds.join(",")+") AND asset_group_asset.status != 'REMOVED' LIMIT 5001"):Promise.resolve([]),
+			campaignIds.length?googleAdsSearch("SELECT campaign.id, campaign_asset.resource_name, campaign_asset.field_type, campaign_asset.status, campaign_asset.primary_status, campaign_asset.primary_status_reasons, asset.id, asset.type, asset.name, asset.final_urls, asset.sitelink_asset.link_text, asset.image_asset.full_size.width_pixels, asset.image_asset.full_size.height_pixels, asset.text_asset.text FROM campaign_asset WHERE campaign.id IN ("+campaignIds.join(",")+") AND campaign_asset.status != 'REMOVED' LIMIT 2001"):Promise.resolve([]),
+			googleAdsSearch("SELECT customer_asset.resource_name, customer_asset.field_type, customer_asset.status, customer_asset.primary_status, customer_asset.primary_status_reasons, asset.id, asset.type, asset.name, asset.final_urls, asset.sitelink_asset.link_text FROM customer_asset WHERE customer_asset.status != 'REMOVED' LIMIT 501"),
+		]);
+		const complete=groupRows.length<201&&groupLinks.length<5001&&campaignLinks.length<2001&&accountLinks.length<501;
+		const counts=(rows: any[],field:string)=>{
+			const out:Record<string,{configured:number,enabled:number,approved:number,automatically_created:number,unknown_policy:number}>={};
+			for(const r of rows){const l=r[field];if(!l?.fieldType)continue;
+				const v=out[l.fieldType]??(out[l.fieldType]={configured:0,enabled:0,approved:0,automatically_created:0,unknown_policy:0});
+				v.configured++;if(l.status==="ENABLED")v.enabled++;
+				if(l.status==="ENABLED"&&l.policySummary?.approvalStatus==="APPROVED")v.approved++;
+				if(l.source==="AUTOMATICALLY_CREATED")v.automatically_created++;
+				if(!l.policySummary?.approvalStatus||l.policySummary.approvalStatus==="UNKNOWN")v.unknown_policy++;
+			}return out;
+		};
+		const data=groups.map(g=>{
+			const assetRows=groupLinks.slice(0,5000).filter(r=>String(r.assetGroup?.id)===String(g.assetGroup.id));
+			const adsRows=campaignLinks.slice(0,2000).filter(r=>String(r.campaign?.id)===String(g.campaign.id));
+			return {campaign:g.campaign,asset_group:g.assetGroup,group_link_counts:counts(assetRows,"assetGroupAsset"),
+				campaign_link_counts:counts(adsRows,"campaignAsset"),...(diag.include_assets?{asset_group_links:assetRows,campaign_links:adsRows}:{})};
+		});
+		let metrics: any=null;
+		if(diag.asset_group_id && diag.include_assets){
+			try{
+				const rows=await googleAdsSearch("SELECT asset_group.id, asset_group_asset.resource_name, asset_group_asset.field_type, metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.conversions, metrics.conversions_value, metrics.video_trueview_views FROM asset_group_asset WHERE asset_group.id = "+diag.asset_group_id+" AND segments.date BETWEEN '"+start_date+"' AND '"+end_date+"' LIMIT 1001");
+				metrics={coverage_complete:rows.length<1001,start_date,end_date,rows:rows.slice(0,1000),note:"Asset-level metrics can overlap and may not sum to group/campaign totals. Missing rows are not verified zeros."};
+			}catch(error){metrics={coverage_complete:false,start_date,end_date,error:String(error)};}
+		}
+		return {...base,coverage_complete:complete,group_count:data.length,group_link_count:Math.min(groupLinks.length,5000),campaign_link_count:Math.min(campaignLinks.length,2000),account_link_counts:counts(accountLinks.slice(0,500),"customerAsset"),account_links:accountLinks.slice(0,500),groups:data,asset_metrics:metrics,
+			note:"Current asset links and policy are separate from actual delivery. Campaign/account assets are shared context, not additive per-group totals. Unknown approval is not healthy; partial/truncated inventory requires narrower reads."};
+	};
+
 	const registerGoogleAdsPerformanceTool = (
 		name: string,
 		resource: "campaign" | "ad_group" | "ad_group_ad",
@@ -10218,6 +10359,13 @@ function createServer() {
 					limit: z.number().int().min(1).max(1000).default(100),
 					...(name === "get_google_ads_campaign_performance" ? {
 						budget_diagnostics: z.object({ campaign_id: z.string().regex(/^\d{1,20}$/), expected_campaign_name: z.string().min(1).max(255) }).strict().optional(),
+						operations_diagnostic: z.discriminatedUnion("action", [
+							z.object({action:z.literal("campaign_inventory")}).strict(),
+							z.object({action:z.literal("change_history")}).strict(),
+							z.object({action:z.literal("conversion_actions")}).strict(),
+							z.object({action:z.literal("pmax_inventory"),campaign_id:z.string().regex(/^\d{1,20}$/).optional(),
+								asset_group_id:z.string().regex(/^\d{1,20}$/).optional(),include_assets:z.boolean().optional()}).strict(),
+						]).optional(),
 					} : {}),
 					...(name === "get_google_ads_ad_performance" ? {
 						campaign_id: z.string().regex(/^\d{1,20}$/).optional(),
@@ -10231,6 +10379,10 @@ function createServer() {
 				try {
 					assertGoogleAdsDate(start_date, "start_date");
 					assertGoogleAdsDate(end_date, "end_date");
+					if (name === "get_google_ads_campaign_performance" && args.operations_diagnostic) {
+						if(args.budget_diagnostics)throw new Error("Choose one diagnostic mode at a time.");
+						return toolResult(await readGoogleAdsOperationsDiagnostic(args));
+					}
 					if (name === "get_google_ads_campaign_performance" && args.budget_diagnostics) return toolResult(await googleBudgetDiagnostics(googleAdsSearch, { ...args.budget_diagnostics, start_date, end_date }));
 					if (name === "get_google_ads_ad_performance" &&
 						(campaign_id || expected_campaign_name || expected_asset_group_name)) {
@@ -10311,7 +10463,7 @@ function createServer() {
 		"get_google_ads_campaign_performance",
 		"campaign",
 		"campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type",
-		"Return read-only Blindmotion Google Ads campaign performance for a date range. Optional budget_diagnostics with exact campaign_id and expected_campaign_name reports its current budget, all shared-budget members, combined daily spend, current primary delivery reasons, bidding strategy and historical lost impression share due to budget/rank where available. Does not mutate or preview budget changes. Diagnostic dates are limited to 93 days; current budget utilisation is indicative, not proof of delivery constraint.",
+		"Return read-only Blindmotion Google Ads campaign performance for a date range. Optional budget_diagnostics with exact campaign_id and expected_campaign_name reports its current budget, all shared-budget members, combined daily spend, current primary delivery reasons, bidding strategy and historical lost impression share due to budget/rank where available. Does not mutate or preview budget changes. Diagnostic dates are limited to 93 days; current budget utilisation is indicative, not proof of delivery constraint. operations_diagnostic provides current account-wide campaign/PMax asset-group inventory, detailed group asset links and metrics, recent change history, and conversion-action configuration.",
 	);
 	registerGoogleAdsPerformanceTool(
 		"get_google_ads_ad_group_performance",
@@ -10802,7 +10954,7 @@ function createServer() {
 		"preview_google_ads_campaign_changes",
 		{
 			description:
-				"Preview Google campaign controls, including exact previously approved ZipGrip A$30/day restart, exact DAILY budget increases/decreases (shared or individual), or one PMax image replacement. SET_DAILY_BUDGET_AUD requires budget ID/name, exact current/new AUD amounts (0.01–500), and the complete expected member campaign ID/name list from budget_diagnostics. Shows all affected members; hash locks live state and runs validateOnly. Legacy percentage increases remain capped at 25% and non-shared only.",
+				"Preview Google campaign controls, including exact guarded existing-campaign pause/resume with approved budget/member identity, exact DAILY budget increases/decreases (shared or individual), or one PMax image replacement. SET_DAILY_BUDGET_AUD requires budget ID/name, exact current/new AUD amounts (0.01–500), and the complete expected member campaign ID/name list from budget_diagnostics. Shows all affected members; hash locks live state and runs validateOnly. Legacy percentage increases remain capped at 25% and non-shared only.",
 			inputSchema: googleAdsCampaignChangeSchema,
 		},
 		async (args) => {
@@ -10820,7 +10972,7 @@ function createServer() {
 					plan_sha256: plan.planSha256,
 					confirmation_required: GOOGLE_ADS_CAMPAIGN_CHANGE_CONFIRMATION,
 					guardrails: {
-						activation_supported: "Exact previously approved ZipGrip A$30/day restart only",
+						activation_supported: "Exact approved existing campaign status transitions with complete budget/member and child checks",
 						exact_aud_budget_decrease_supported: true,
 						legacy_percentage_increase_maximum: 25,
 						exact_aud_change_percentage_cap: null,
@@ -10841,7 +10993,7 @@ function createServer() {
 		"apply_google_ads_campaign_changes_guarded",
 		{
 			description:
-				"Apply an explicitly approved hash-locked Google preview, including the exact ZipGrip A$30/day status-only restart or exact shared or individual DAILY budget increases/decreases. Rechecks amount and complete membership before writing, validates atomically, verifies afterward and attempts rollback on verification failure. Changes only the previewed fields; no bidding or targeting changes.",
+				"Apply an explicitly approved hash-locked Google preview, including exact existing-campaign status-only pause/resume or exact shared or individual DAILY budget increases/decreases. Rechecks amount and complete membership before writing, validates atomically, verifies afterward and attempts rollback on verification failure. Changes only the previewed fields; no bidding or targeting changes.",
 			inputSchema: googleAdsCampaignChangeSchema.extend({
 				expected_plan_sha256: z.string().regex(/^[0-9a-f]{64}$/),
 				confirmation: z.literal(GOOGLE_ADS_CAMPAIGN_CHANGE_CONFIRMATION),
@@ -10876,7 +11028,7 @@ function createServer() {
 				for (const exact of plan.plannedChanges.filter((c: any) => c.action === "SET_DAILY_BUDGET_AUD")) {
 					await verifyExactBudget(googleAdsSearch, plan.customerId, exact, false);
 				}
-				const activation = plan.plannedChanges.filter((c: any) => c.action === "ENABLE_ZIPGRIP_CAMPAIGN");
+				const activation = plan.plannedChanges.filter((c: any) => c.action === "ENABLE_ZIPGRIP_CAMPAIGN" || c.action === "SET_CAMPAIGN_STATUS");
 				if (activation.length) await verifyGoogleAdsCampaignChangePlan(activation, false);
 				let mutationReturned = false;
 				try {
