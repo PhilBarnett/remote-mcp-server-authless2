@@ -11031,26 +11031,233 @@ function createServer() {
 		},
 	);
 
+	// Additive repair is separate from the initial asset bootstrap. Exact existing
+	// ZipGrip identity only; no campaign, budget, conversion or status operations.
+	const zipGripCoverageSchema = z.object({
+				mode: z.enum(["audit", "preview", "apply"]),
+				images: z.array(z.object({
+					field_type: z.enum(["MARKETING_IMAGE", "LANDSCAPE_LOGO"]),
+					name: z.string().trim().min(1).max(82),
+					existing_asset_id: z.string().regex(/^[1-9][0-9]*$/).optional(),
+					data_base64: z.string().min(1).max(7000000).optional(),
+					mime_type: z.enum(["image/jpeg", "image/png"]).optional(),
+					sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+				}).strict()).max(2).optional(),
+				sitelinks: z.array(z.object({
+					existing_asset_id: z.string().regex(/^[1-9][0-9]*$/).optional(),
+					link_text: z.string().trim().min(1).max(25),
+					final_url: z.string().url(),
+					description1: z.string().trim().min(1).max(35).optional(),
+					description2: z.string().trim().min(1).max(35).optional(),
+				}).strict()).max(6).optional(),
+				expected_plan_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+				confirmation: z.literal("CONFIRM ADD ZIPGRIP PMAX COVERAGE ASSETS").optional(),
+			}).strict();
+	const runZipGripPmaxCoverage = async (input: z.infer<typeof zipGripCoverageSchema>) => {
+			try {
+				const campaignId = "24223451940";
+				const assetGroupId = "6745778074";
+				const stateArgs = {
+					productId: 1301, expectedProductName: "Zip Sided Outdoor Blinds",
+					campaignLabel: "ZipGrip", campaignId, assetGroupId,
+					allowExistingZipGrip: true, requirePaused: input.mode !== "audit",
+				};
+				const sitelinkColumns = "asset.id, asset.resource_name, asset.name, asset.type, asset.final_urls, asset.sitelink_asset.link_text, asset.sitelink_asset.description1, asset.sitelink_asset.description2, asset.sitelink_asset.start_date, asset.sitelink_asset.end_date";
+				const imageColumns = "asset.id, asset.resource_name, asset.name, asset.type, asset.image_asset.full_size.url, asset.image_asset.full_size.width_pixels, asset.image_asset.full_size.height_pixels, asset.image_asset.file_size";
+				const read = async () => {
+					const state = await getProductPmaxAssetState(stateArgs);
+					if (state.asset_group?.name !== "ZipGrip blinds" || !state.brand_guidelines_enabled) throw new Error("Unexpected ZipGrip identity or brand asset ownership.");
+					const campaignSitelinks = await googleAdsSearch(
+						"SELECT campaign_asset.resource_name, campaign_asset.status, campaign_asset.primary_status, campaign_asset.primary_status_reasons, " + sitelinkColumns +
+						" FROM campaign_asset WHERE campaign.id = " + campaignId + " AND campaign_asset.field_type = 'SITELINK' AND campaign_asset.status != 'REMOVED'");
+					const customerSitelinks = await googleAdsSearch(
+						"SELECT customer_asset.resource_name, customer_asset.status, customer_asset.primary_status, customer_asset.primary_status_reasons, " + sitelinkColumns +
+						" FROM customer_asset WHERE customer_asset.field_type = 'SITELINK' AND customer_asset.status != 'REMOVED'");
+					return {state, campaignSitelinks, customerSitelinks};
+				};
+				const before = await read();
+				const existingLinks = (state: typeof before.state) => [
+					...state.asset_group_assets.map((r: any) => r.assetGroupAsset),
+					...state.campaign_brand_assets.map((r: any) => r.campaignAsset),
+				].map((link: any) => String(link.resourceName) + "|" + String(link.status)).sort();
+				const sitelinkIdentity = (rows: any[], scope: "campaignAsset" | "customerAsset") =>
+					rows.map(r => String(r[scope]?.resourceName) + "|" + String(r[scope]?.status)).sort();
+				const fingerprint = (current: typeof before) => JSON.stringify({
+					customer: getGoogleAdsConfig().customerId,
+					campaign: current.state.campaign.resourceName,
+					status: current.state.campaign.status,
+					group: current.state.asset_group.resourceName,
+					group_status: current.state.asset_group.status,
+					brand: current.state.brand_guidelines_enabled,
+					links: existingLinks(current.state),
+					account_sitelinks: sitelinkIdentity(current.customerSitelinks, "customerAsset"),
+					campaign_sitelinks: sitelinkIdentity(current.campaignSitelinks, "campaignAsset"),
+				});
+				const onlineUrl = (value: string) => {
+					const url = new URL(value);
+					if (url.origin !== "https://online.blindmotion.com.au" || url.username || url.password ||
+						url.search || url.hash || !url.pathname || url.pathname === "/") throw new Error("Sitelinks must use an exact dedicated Blindmotion Online HTTPS page URL without query or fragment.");
+					return url.href;
+				};
+				const onlineCandidate = (asset: any) => {
+					try { return asset?.finalUrls?.length === 1 && onlineUrl(asset.finalUrls[0]) === asset.finalUrls[0]; }
+					catch { return false; }
+				};
+				if (input.mode === "audit") {
+					if (input.images?.length || input.sitelinks?.length || input.confirmation || input.expected_plan_sha256) throw new Error("Audit accepts no change inputs.");
+					const [zipImages, logoImages, sitelinks] = await Promise.all([
+						googleAdsSearch("SELECT " + imageColumns + " FROM asset WHERE asset.type = 'IMAGE' AND asset.name LIKE '%ZipGrip%' LIMIT 200"),
+						googleAdsSearch("SELECT " + imageColumns + " FROM asset WHERE asset.type = 'IMAGE' AND asset.name LIKE '%Blindmotion%' LIMIT 200"),
+						googleAdsSearch("SELECT " + sitelinkColumns + " FROM asset WHERE asset.type = 'SITELINK' LIMIT 200"),
+					]);
+					const candidates = [...zipImages, ...logoImages].filter((r: any) => {
+						const image = r.asset?.imageAsset?.fullSize;
+						const ratio = Number(image?.widthPixels) / Number(image?.heightPixels);
+						return Number.isFinite(ratio) && (Math.abs(ratio - 1.91) <= 0.02 || Math.abs(ratio - 4) <= 0.02);
+					});
+					return toolResult({
+						read_only: true, customer_id: getGoogleAdsConfig().customerId,
+						campaign: before.state.campaign, asset_group: before.state.asset_group, counts: before.state.counts,
+						campaign_sitelinks: before.campaignSitelinks, customer_sitelinks: before.customerSitelinks,
+						reusable_image_candidates: [...new Map(candidates.map((r: any) => [r.asset.id, r.asset])).values()],
+						reusable_online_sitelinks: sitelinks.filter((r: any) => onlineCandidate(r.asset)).map((r: any) => r.asset),
+						candidate_query_limits: {images_per_name_filter: 200, sitelinks: 200},
+						note: "Configured account/campaign links are not proof of eligibility or serving. Review policy/status, date, relevance and unique destinations. Candidates are not approved recommendations.",
+					});
+				}
+				if (input.mode === "apply" && (!input.expected_plan_sha256 || input.confirmation !== "CONFIRM ADD ZIPGRIP PMAX COVERAGE ASSETS")) throw new Error("Apply requires explicit confirmation and the current preview hash.");
+				if (input.mode === "preview" && (input.confirmation || input.expected_plan_sha256)) throw new Error("Preview must not include apply controls.");
+				const images = input.images ?? [];
+				const sitelinks = input.sitelinks ?? [];
+				if (images.length + sitelinks.length === 0) throw new Error("No additions supplied.");
+				if (new Set(images.map(i => i.field_type)).size !== images.length) throw new Error("Only one additional image per supported field type.");
+				const linksBefore = existingLinks(before.state);
+				const allSitelinks = [...before.campaignSitelinks, ...before.customerSitelinks];
+				const canonicalDestination = (value: string) => { const u = new URL(value); return u.origin + u.pathname.replace(/\/+$/, ""); };
+				const usedUrls = new Set(allSitelinks.flatMap(r => (r.asset?.finalUrls ?? []).map((url: string) => canonicalDestination(url))));
+				const requestedUrls = new Set<string>();
+				const usedIds = new Set<string>();
+				const operations: any[] = [];
+				const expected: Array<{field: string; resource?: string; name?: string; text?: string; url?: string}> = [];
+				let temp = -24000;
+				for (const image of images) {
+					const count = before.state.counts[image.field_type] ?? 0;
+					const target = image.field_type === "MARKETING_IMAGE" ? 4 : 1;
+					if (count >= target) throw new Error("Requested image coverage target is already met.");
+					let assetResource: string;
+					let verifiedName: string | undefined;
+					if (image.existing_asset_id) {
+						if (image.data_base64 || image.mime_type || image.sha256) throw new Error("Existing image cannot also contain upload data.");
+						const rows = await googleAdsSearch("SELECT " + imageColumns + " FROM asset WHERE asset.id = " + image.existing_asset_id + " LIMIT 2");
+						const a = rows[0]?.asset;
+						assetResource = productPmaxAssetResource(image.existing_asset_id);
+						if (rows.length !== 1 || a?.resourceName !== assetResource || a?.type !== "IMAGE" || a?.name !== image.name) throw new Error("Existing image identity changed or is not an image.");
+						validatePmaxExistingImage(a.imageAsset?.fullSize, image.field_type);
+					} else {
+						if (!image.data_base64 || !image.mime_type || !image.sha256 || !/^[A-Za-z0-9+/]+={0,2}$/.test(image.data_base64)) throw new Error("New image requires complete base64, MIME type and SHA256.");
+						const bytes = Uint8Array.from(atob(image.data_base64), c => c.charCodeAt(0));
+						if (bytesToBase64(bytes) !== image.data_base64 || await sha256Hex(bytes) !== image.sha256) throw new Error("Image bytes do not match the expected SHA256.");
+						validateZipGripImage(bytes, image.mime_type, image.field_type);
+						verifiedName = image.name + " " + image.sha256.slice(0, 12);
+						if ([...before.state.asset_group_assets, ...before.state.campaign_brand_assets].some((r: any) => r.asset?.name === verifiedName)) throw new Error("Image already exists in the group or campaign; inspect before retrying.");
+						assetResource = productPmaxAssetResource(String(temp--));
+						operations.push({assetOperation:{create:{resourceName:assetResource, name:verifiedName, imageAsset:{data:image.data_base64}}}});
+					}
+					if (linksBefore.some(link => link.includes("~" + assetResource.split("/").pop() + "~" + image.field_type + "|"))) throw new Error("Image is already linked; inspect before retrying.");
+					if (usedIds.has(assetResource)) throw new Error("Duplicate asset.");
+					usedIds.add(assetResource);
+					operations.push(buildProductPmaxAssetLinkOperation(campaignId, assetGroupId, assetResource, image.field_type, true));
+					expected.push({field:image.field_type, ...(verifiedName ? {name:verifiedName} : {resource:assetResource})});
+				}
+				for (const link of sitelinks) {
+					const url = onlineUrl(link.final_url);
+					if (usedUrls.has(canonicalDestination(url)) || requestedUrls.has(canonicalDestination(url))) throw new Error("Duplicate or already enabled sitelink destination; inspect existing links.");
+					requestedUrls.add(canonicalDestination(url));
+					const response = await fetch(url, {redirect:"manual", signal:AbortSignal.timeout(10000)});
+					if (!response.ok || !response.headers.get("content-type")?.startsWith("text/html")) throw new Error("Sitelink destination did not return a successful HTML page: " + url);
+					await response.body?.cancel();
+					let assetResource: string;
+					if (link.existing_asset_id) {
+						const rows = await googleAdsSearch("SELECT " + sitelinkColumns + " FROM asset WHERE asset.id = " + link.existing_asset_id + " LIMIT 2");
+						const a = rows[0]?.asset;
+						assetResource = productPmaxAssetResource(link.existing_asset_id);
+						if (rows.length !== 1 || a?.resourceName !== assetResource || a?.type !== "SITELINK" ||
+							a?.sitelinkAsset?.linkText !== link.link_text || a?.finalUrls?.length !== 1 || a.finalUrls[0] !== url ||
+							a.sitelinkAsset?.startDate || a.sitelinkAsset?.endDate) throw new Error("Existing sitelink identity, URL or schedule does not match; inspect before retrying.");
+						if (allSitelinks.some(r => r.asset?.resourceName === assetResource)) throw new Error("Sitelink already has an account/campaign association; refusing to reactivate or duplicate it.");
+					} else {
+						if (!link.description1 || !link.description2) throw new Error("New sitelinks require both descriptions.");
+						assetResource = productPmaxAssetResource(String(temp--));
+						operations.push({assetOperation:{create:{resourceName:assetResource, finalUrls:[url],
+							sitelinkAsset:{linkText:link.link_text, description1:link.description1, description2:link.description2}}}});
+					}
+					if (usedIds.has(assetResource)) throw new Error("Duplicate asset.");
+					usedIds.add(assetResource);
+					operations.push({campaignAssetOperation:{create:{campaign:productPmaxCampaignResource(campaignId), asset:assetResource, fieldType:"SITELINK", status:"ENABLED"}}});
+					expected.push({field:"SITELINK", text:link.link_text, url, ...(link.existing_asset_id ? {resource:assetResource} : {})});
+				}
+				// Include exact full input/bytes and all current link statuses in the preview hash.
+				const planSha = await sha256Hex(new TextEncoder().encode(JSON.stringify({before:fingerprint(before), operations})));
+				if (input.mode === "apply" && input.expected_plan_sha256 !== planSha) throw new Error("Preview is stale or inputs changed. Re-preview.");
+				await googleAdsMutate(operations, true);
+				if (input.mode === "preview") return toolResult({preview_only:true, plan_sha256:planSha, additions:expected, validation_passed:true, campaign_status:before.state.campaign.status, activation_performed:false});
+				const preApply = await read();
+				if (fingerprint(preApply) !== fingerprint(before)) throw new Error("Campaign, group or linked assets changed after validation; re-preview.");
+				await googleAdsMutate(operations, false);
+				const after = await read();
+				const afterLinks = new Set(existingLinks(after.state));
+				const afterCustomer = sitelinkIdentity(after.customerSitelinks, "customerAsset");
+				const verified = expected.map(e => {
+					const rows = e.field === "SITELINK" ? after.campaignSitelinks :
+						e.field === "LANDSCAPE_LOGO" ? after.state.campaign_brand_assets : after.state.asset_group_assets;
+					return rows.filter((r: any) => {
+						const link = r.campaignAsset ?? r.assetGroupAsset;
+						return (link?.fieldType === e.field || e.field === "SITELINK") ?
+							link?.status === "ENABLED" && (!e.resource || r.asset?.resourceName === e.resource) &&
+							(!e.name || r.asset?.name === e.name) && (!e.text || r.asset?.sitelinkAsset?.linkText === e.text) &&
+							(!e.url || r.asset?.finalUrls?.length === 1 && r.asset.finalUrls[0] === e.url) : false;
+					});
+				});
+				if (before.state.campaign.status !== after.state.campaign.status ||
+					before.state.asset_group.status !== after.state.asset_group.status ||
+					linksBefore.some(link => !afterLinks.has(link)) ||
+					JSON.stringify(afterCustomer) !== JSON.stringify(sitelinkIdentity(before.customerSitelinks, "customerAsset")) ||
+					verified.some(rows => rows.length !== 1)) throw new Error("Mutation returned; independent verification incomplete. Audit current state before any retry.");
+				return toolResult({applied:true, plan_sha256:planSha, verified_links:verified.flat(), counts:after.state.counts,
+					ad_strength:after.state.asset_group.adStrength, campaign_status:after.state.campaign.status,
+					asset_group_status:after.state.asset_group.status, activation_performed:false});
+			} catch (error) { return toolError(error); }
+	};
+	// End additive ZipGrip coverage repair.
+
 	server.registerTool(
 		"bootstrap_google_ads_product_pmax_asset_group_guarded",
 		{
 			description:
-				"Atomically create or reuse a complete initial text, Blindmotion-hosted image and brand bundle for one validated PAUSED product PMax asset group. Enforces Google limits, validates image bytes/dimensions, uses validateOnly preflight and cannot activate delivery.",
-			inputSchema: productPmaxBootstrapSchema,
+				"Initial product PMax bootstrap, or an opt-in exact ZipGrip coverage repair. Initial bootstrap preserves existing validation. coverage_repair audits current account/campaign sitelinks and reusable assets, or previews/hash-locks additive landscape image, horizontal logo and campaign sitelink links on the exact paused ZipGrip parent. No activation, removals, budget, targeting or bidding changes.",
+			inputSchema: productPmaxResourceSchema.extend({
+				headlines: z.array(z.string().trim().min(1).max(30)).min(3).max(15).optional(),
+				long_headlines: z.array(z.string().trim().min(1).max(90)).min(1).max(5).optional(),
+				descriptions: z.array(z.string().trim().min(1).max(90)).min(2).max(5).optional(),
+				business_name: z.string().trim().min(1).max(25).optional(),
+				images: z.array(productPmaxImageSchema).min(3).max(20).optional(),
+				confirmation: z.literal(GOOGLE_ADS_PRODUCT_PMAX_BOOTSTRAP_CONFIRMATION).optional(),
+				coverage_repair: zipGripCoverageSchema.optional(),
+			}).strict(),
 		},
-		async ({
-			product_id,
-			expected_product_name,
-			campaign_label,
-			campaign_id,
-			asset_group_id,
-			headlines,
-			long_headlines,
-			descriptions,
-			business_name,
-			images,
-		}) => {
+		async (input) => {
 			try {
+				if (input.coverage_repair) {
+					if (input.product_id !== 1301 || input.expected_product_name !== "Zip Sided Outdoor Blinds" ||
+						input.campaign_label !== "ZipGrip" || input.campaign_id !== "24223451940" ||
+						input.asset_group_id !== "6745778074" || input.headlines || input.long_headlines ||
+						input.descriptions || input.business_name || input.images || input.confirmation) {
+						throw new Error("Coverage repair requires the exact ZipGrip identity and no bootstrap fields.");
+					}
+					return await runZipGripPmaxCoverage(input.coverage_repair);
+				}
+				const {product_id, expected_product_name, campaign_label, campaign_id, asset_group_id,
+					headlines, long_headlines, descriptions, business_name, images} = productPmaxBootstrapSchema.parse(input);
 				const stateArgs = {
 					productId: product_id,
 					expectedProductName: expected_product_name,
@@ -11399,211 +11606,6 @@ function createServer() {
 			}
 		},
 	);
-
-	// Additive repair is separate from the initial asset bootstrap. Exact existing
-	// ZipGrip identity only; no campaign, budget, conversion or status operations.
-	server.registerTool(
-		"manage_zipgrip_pmax_asset_coverage",
-		{
-			description: "Audit account/campaign sitelinks and reusable images for the exact existing Blindmotion ZipGrip PMax. Preview or hash-locked apply additive landscape images, horizontal logos and campaign sitelinks only while its parent is paused; never removes assets or activates delivery. New image bytes require an exact SHA256 and validated dimensions. Preview validates with Google; apply independently verifies unchanged existing links and exact additions.",
-			inputSchema: z.object({
-				mode: z.enum(["audit", "preview", "apply"]),
-				images: z.array(z.object({
-					field_type: z.enum(["MARKETING_IMAGE", "LANDSCAPE_LOGO"]),
-					name: z.string().trim().min(1).max(82),
-					existing_asset_id: z.string().regex(/^[1-9][0-9]*$/).optional(),
-					data_base64: z.string().min(1).max(7000000).optional(),
-					mime_type: z.enum(["image/jpeg", "image/png"]).optional(),
-					sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-				}).strict()).max(2).optional(),
-				sitelinks: z.array(z.object({
-					existing_asset_id: z.string().regex(/^[1-9][0-9]*$/).optional(),
-					link_text: z.string().trim().min(1).max(25),
-					final_url: z.string().url(),
-					description1: z.string().trim().min(1).max(35).optional(),
-					description2: z.string().trim().min(1).max(35).optional(),
-				}).strict()).max(6).optional(),
-				expected_plan_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-				confirmation: z.literal("CONFIRM ADD ZIPGRIP PMAX COVERAGE ASSETS").optional(),
-			}).strict(),
-		},
-		async (input) => {
-			try {
-				const campaignId = "24223451940";
-				const assetGroupId = "6745778074";
-				const stateArgs = {
-					productId: 1301, expectedProductName: "Zip Sided Outdoor Blinds",
-					campaignLabel: "ZipGrip", campaignId, assetGroupId,
-					allowExistingZipGrip: true, requirePaused: input.mode !== "audit",
-				};
-				const sitelinkColumns = "asset.id, asset.resource_name, asset.name, asset.type, asset.final_urls, asset.sitelink_asset.link_text, asset.sitelink_asset.description1, asset.sitelink_asset.description2, asset.sitelink_asset.start_date, asset.sitelink_asset.end_date";
-				const imageColumns = "asset.id, asset.resource_name, asset.name, asset.type, asset.image_asset.full_size.url, asset.image_asset.full_size.width_pixels, asset.image_asset.full_size.height_pixels, asset.image_asset.file_size";
-				const read = async () => {
-					const state = await getProductPmaxAssetState(stateArgs);
-					if (state.asset_group?.name !== "ZipGrip blinds" || !state.brand_guidelines_enabled) throw new Error("Unexpected ZipGrip identity or brand asset ownership.");
-					const campaignSitelinks = await googleAdsSearch(
-						"SELECT campaign_asset.resource_name, campaign_asset.status, campaign_asset.primary_status, campaign_asset.primary_status_reasons, " + sitelinkColumns +
-						" FROM campaign_asset WHERE campaign.id = " + campaignId + " AND campaign_asset.field_type = 'SITELINK' AND campaign_asset.status != 'REMOVED'");
-					const customerSitelinks = await googleAdsSearch(
-						"SELECT customer_asset.resource_name, customer_asset.status, customer_asset.primary_status, customer_asset.primary_status_reasons, " + sitelinkColumns +
-						" FROM customer_asset WHERE customer_asset.field_type = 'SITELINK' AND customer_asset.status != 'REMOVED'");
-					return {state, campaignSitelinks, customerSitelinks};
-				};
-				const before = await read();
-				const existingLinks = (state: typeof before.state) => [
-					...state.asset_group_assets.map((r: any) => r.assetGroupAsset),
-					...state.campaign_brand_assets.map((r: any) => r.campaignAsset),
-				].map((link: any) => String(link.resourceName) + "|" + String(link.status)).sort();
-				const sitelinkIdentity = (rows: any[], scope: "campaignAsset" | "customerAsset") =>
-					rows.map(r => String(r[scope]?.resourceName) + "|" + String(r[scope]?.status)).sort();
-				const fingerprint = (current: typeof before) => JSON.stringify({
-					customer: getGoogleAdsConfig().customerId,
-					campaign: current.state.campaign.resourceName,
-					status: current.state.campaign.status,
-					group: current.state.asset_group.resourceName,
-					group_status: current.state.asset_group.status,
-					brand: current.state.brand_guidelines_enabled,
-					links: existingLinks(current.state),
-					account_sitelinks: sitelinkIdentity(current.customerSitelinks, "customerAsset"),
-					campaign_sitelinks: sitelinkIdentity(current.campaignSitelinks, "campaignAsset"),
-				});
-				const onlineUrl = (value: string) => {
-					const url = new URL(value);
-					if (url.origin !== "https://online.blindmotion.com.au" || url.username || url.password ||
-						url.search || url.hash || !url.pathname || url.pathname === "/") throw new Error("Sitelinks must use an exact dedicated Blindmotion Online HTTPS page URL without query or fragment.");
-					return url.href;
-				};
-				const onlineCandidate = (asset: any) => {
-					try { return asset?.finalUrls?.length === 1 && onlineUrl(asset.finalUrls[0]) === asset.finalUrls[0]; }
-					catch { return false; }
-				};
-				if (input.mode === "audit") {
-					if (input.images?.length || input.sitelinks?.length || input.confirmation || input.expected_plan_sha256) throw new Error("Audit accepts no change inputs.");
-					const [zipImages, logoImages, sitelinks] = await Promise.all([
-						googleAdsSearch("SELECT " + imageColumns + " FROM asset WHERE asset.type = 'IMAGE' AND asset.name LIKE '%ZipGrip%' LIMIT 200"),
-						googleAdsSearch("SELECT " + imageColumns + " FROM asset WHERE asset.type = 'IMAGE' AND asset.name LIKE '%Blindmotion%' LIMIT 200"),
-						googleAdsSearch("SELECT " + sitelinkColumns + " FROM asset WHERE asset.type = 'SITELINK' LIMIT 200"),
-					]);
-					const candidates = [...zipImages, ...logoImages].filter((r: any) => {
-						const image = r.asset?.imageAsset?.fullSize;
-						const ratio = Number(image?.widthPixels) / Number(image?.heightPixels);
-						return Number.isFinite(ratio) && (Math.abs(ratio - 1.91) <= 0.02 || Math.abs(ratio - 4) <= 0.02);
-					});
-					return toolResult({
-						read_only: true, customer_id: getGoogleAdsConfig().customerId,
-						campaign: before.state.campaign, asset_group: before.state.asset_group, counts: before.state.counts,
-						campaign_sitelinks: before.campaignSitelinks, customer_sitelinks: before.customerSitelinks,
-						reusable_image_candidates: [...new Map(candidates.map((r: any) => [r.asset.id, r.asset])).values()],
-						reusable_online_sitelinks: sitelinks.filter((r: any) => onlineCandidate(r.asset)).map((r: any) => r.asset),
-						candidate_query_limits: {images_per_name_filter: 200, sitelinks: 200},
-						note: "Configured account/campaign links are not proof of eligibility or serving. Review policy/status, date, relevance and unique destinations. Candidates are not approved recommendations.",
-					});
-				}
-				if (input.mode === "apply" && (!input.expected_plan_sha256 || input.confirmation !== "CONFIRM ADD ZIPGRIP PMAX COVERAGE ASSETS")) throw new Error("Apply requires explicit confirmation and the current preview hash.");
-				if (input.mode === "preview" && (input.confirmation || input.expected_plan_sha256)) throw new Error("Preview must not include apply controls.");
-				const images = input.images ?? [];
-				const sitelinks = input.sitelinks ?? [];
-				if (images.length + sitelinks.length === 0) throw new Error("No additions supplied.");
-				if (new Set(images.map(i => i.field_type)).size !== images.length) throw new Error("Only one additional image per supported field type.");
-				const linksBefore = existingLinks(before.state);
-				const allSitelinks = [...before.campaignSitelinks, ...before.customerSitelinks];
-				const canonicalDestination = (value: string) => { const u = new URL(value); return u.origin + u.pathname.replace(/\/+$/, ""); };
-				const usedUrls = new Set(allSitelinks.flatMap(r => (r.asset?.finalUrls ?? []).map((url: string) => canonicalDestination(url))));
-				const requestedUrls = new Set<string>();
-				const usedIds = new Set<string>();
-				const operations: any[] = [];
-				const expected: Array<{field: string; resource?: string; name?: string; text?: string; url?: string}> = [];
-				let temp = -24000;
-				for (const image of images) {
-					const count = before.state.counts[image.field_type] ?? 0;
-					const target = image.field_type === "MARKETING_IMAGE" ? 4 : 1;
-					if (count >= target) throw new Error("Requested image coverage target is already met.");
-					let assetResource: string;
-					let verifiedName: string | undefined;
-					if (image.existing_asset_id) {
-						if (image.data_base64 || image.mime_type || image.sha256) throw new Error("Existing image cannot also contain upload data.");
-						const rows = await googleAdsSearch("SELECT " + imageColumns + " FROM asset WHERE asset.id = " + image.existing_asset_id + " LIMIT 2");
-						const a = rows[0]?.asset;
-						assetResource = productPmaxAssetResource(image.existing_asset_id);
-						if (rows.length !== 1 || a?.resourceName !== assetResource || a?.type !== "IMAGE" || a?.name !== image.name) throw new Error("Existing image identity changed or is not an image.");
-						validatePmaxExistingImage(a.imageAsset?.fullSize, image.field_type);
-					} else {
-						if (!image.data_base64 || !image.mime_type || !image.sha256 || !/^[A-Za-z0-9+/]+={0,2}$/.test(image.data_base64)) throw new Error("New image requires complete base64, MIME type and SHA256.");
-						const bytes = Uint8Array.from(atob(image.data_base64), c => c.charCodeAt(0));
-						if (bytesToBase64(bytes) !== image.data_base64 || await sha256Hex(bytes) !== image.sha256) throw new Error("Image bytes do not match the expected SHA256.");
-						validateZipGripImage(bytes, image.mime_type, image.field_type);
-						verifiedName = image.name + " " + image.sha256.slice(0, 12);
-						if ([...before.state.asset_group_assets, ...before.state.campaign_brand_assets].some((r: any) => r.asset?.name === verifiedName)) throw new Error("Image already exists in the group or campaign; inspect before retrying.");
-						assetResource = productPmaxAssetResource(String(temp--));
-						operations.push({assetOperation:{create:{resourceName:assetResource, name:verifiedName, imageAsset:{data:image.data_base64}}}});
-					}
-					if (linksBefore.some(link => link.includes("~" + assetResource.split("/").pop() + "~" + image.field_type + "|"))) throw new Error("Image is already linked; inspect before retrying.");
-					if (usedIds.has(assetResource)) throw new Error("Duplicate asset.");
-					usedIds.add(assetResource);
-					operations.push(buildProductPmaxAssetLinkOperation(campaignId, assetGroupId, assetResource, image.field_type, true));
-					expected.push({field:image.field_type, ...(verifiedName ? {name:verifiedName} : {resource:assetResource})});
-				}
-				for (const link of sitelinks) {
-					const url = onlineUrl(link.final_url);
-					if (usedUrls.has(canonicalDestination(url)) || requestedUrls.has(canonicalDestination(url))) throw new Error("Duplicate or already enabled sitelink destination; inspect existing links.");
-					requestedUrls.add(canonicalDestination(url));
-					const response = await fetch(url, {redirect:"manual", signal:AbortSignal.timeout(10000)});
-					if (!response.ok || !response.headers.get("content-type")?.startsWith("text/html")) throw new Error("Sitelink destination did not return a successful HTML page: " + url);
-					await response.body?.cancel();
-					let assetResource: string;
-					if (link.existing_asset_id) {
-						const rows = await googleAdsSearch("SELECT " + sitelinkColumns + " FROM asset WHERE asset.id = " + link.existing_asset_id + " LIMIT 2");
-						const a = rows[0]?.asset;
-						assetResource = productPmaxAssetResource(link.existing_asset_id);
-						if (rows.length !== 1 || a?.resourceName !== assetResource || a?.type !== "SITELINK" ||
-							a?.sitelinkAsset?.linkText !== link.link_text || a?.finalUrls?.length !== 1 || a.finalUrls[0] !== url ||
-							a.sitelinkAsset?.startDate || a.sitelinkAsset?.endDate) throw new Error("Existing sitelink identity, URL or schedule does not match; inspect before retrying.");
-						if (allSitelinks.some(r => r.asset?.resourceName === assetResource)) throw new Error("Sitelink already has an account/campaign association; refusing to reactivate or duplicate it.");
-					} else {
-						if (!link.description1 || !link.description2) throw new Error("New sitelinks require both descriptions.");
-						assetResource = productPmaxAssetResource(String(temp--));
-						operations.push({assetOperation:{create:{resourceName:assetResource, finalUrls:[url],
-							sitelinkAsset:{linkText:link.link_text, description1:link.description1, description2:link.description2}}}});
-					}
-					if (usedIds.has(assetResource)) throw new Error("Duplicate asset.");
-					usedIds.add(assetResource);
-					operations.push({campaignAssetOperation:{create:{campaign:productPmaxCampaignResource(campaignId), asset:assetResource, fieldType:"SITELINK", status:"ENABLED"}}});
-					expected.push({field:"SITELINK", text:link.link_text, url, ...(link.existing_asset_id ? {resource:assetResource} : {})});
-				}
-				// Include exact full input/bytes and all current link statuses in the preview hash.
-				const planSha = await sha256Hex(new TextEncoder().encode(JSON.stringify({before:fingerprint(before), operations})));
-				if (input.mode === "apply" && input.expected_plan_sha256 !== planSha) throw new Error("Preview is stale or inputs changed. Re-preview.");
-				await googleAdsMutate(operations, true);
-				if (input.mode === "preview") return toolResult({preview_only:true, plan_sha256:planSha, additions:expected, validation_passed:true, campaign_status:before.state.campaign.status, activation_performed:false});
-				const preApply = await read();
-				if (fingerprint(preApply) !== fingerprint(before)) throw new Error("Campaign, group or linked assets changed after validation; re-preview.");
-				await googleAdsMutate(operations, false);
-				const after = await read();
-				const afterLinks = new Set(existingLinks(after.state));
-				const afterCustomer = sitelinkIdentity(after.customerSitelinks, "customerAsset");
-				const verified = expected.map(e => {
-					const rows = e.field === "SITELINK" ? after.campaignSitelinks :
-						e.field === "LANDSCAPE_LOGO" ? after.state.campaign_brand_assets : after.state.asset_group_assets;
-					return rows.filter((r: any) => {
-						const link = r.campaignAsset ?? r.assetGroupAsset;
-						return (link?.fieldType === e.field || e.field === "SITELINK") ?
-							link?.status === "ENABLED" && (!e.resource || r.asset?.resourceName === e.resource) &&
-							(!e.name || r.asset?.name === e.name) && (!e.text || r.asset?.sitelinkAsset?.linkText === e.text) &&
-							(!e.url || r.asset?.finalUrls?.length === 1 && r.asset.finalUrls[0] === e.url) : false;
-					});
-				});
-				if (before.state.campaign.status !== after.state.campaign.status ||
-					before.state.asset_group.status !== after.state.asset_group.status ||
-					linksBefore.some(link => !afterLinks.has(link)) ||
-					JSON.stringify(afterCustomer) !== JSON.stringify(sitelinkIdentity(before.customerSitelinks, "customerAsset")) ||
-					verified.some(rows => rows.length !== 1)) throw new Error("Mutation returned; independent verification incomplete. Audit current state before any retry.");
-				return toolResult({applied:true, plan_sha256:planSha, verified_links:verified.flat(), counts:after.state.counts,
-					ad_strength:after.state.asset_group.adStrength, campaign_status:after.state.campaign.status,
-					asset_group_status:after.state.asset_group.status, activation_performed:false});
-			} catch (error) { return toolError(error); }
-		},
-	);
-
 
 	/* Guarded Google Ads creation tools. They can only build a PAUSED ZipGrip draft.
 	 * Kept for backwards compatibility while callers migrate to the reusable tools. */
