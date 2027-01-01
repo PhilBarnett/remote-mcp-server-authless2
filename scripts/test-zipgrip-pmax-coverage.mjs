@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 
 const source = readFileSync(new URL("../src/index.ts", import.meta.url), "utf8");
 const start = source.indexOf("// Additive repair is separate from the initial asset bootstrap.");
-const end = source.indexOf("/* Guarded Google Ads creation tools.", start);
+const end = source.indexOf("// End additive ZipGrip coverage repair.", start);
 assert.ok(start >= 0 && end > start);
 const code = stripTypeScriptTypes(source.slice(start, end));
 const chain = new Proxy(function() {}, { get: () => chain, apply: () => chain });
@@ -15,7 +15,7 @@ const old = {assetGroupAsset:{resourceName:"customers/6610097637/assetGroupAsset
 const added = {assetGroupAsset:{resourceName:"customers/6610097637/assetGroupAssets/6745778074~99~MARKETING_IMAGE", status:"ENABLED", fieldType:"MARKETING_IMAGE"}, asset:image};
 const request = {mode:"preview", images:[{field_type:"MARKETING_IMAGE", name:image.name, existing_asset_id:"99"}]};
 function fixture({lostOld=false, existingSitelinks=[], changedBeforeApply=false}={}) {
-	let handler, written=false, reads=0;
+	let written=false, reads=0;
 	const calls=[];
 	const state = () => ({
 		campaign:{resourceName:"customers/6610097637/campaigns/24223451940", status:"PAUSED"},
@@ -24,7 +24,6 @@ function fixture({lostOld=false, existingSitelinks=[], changedBeforeApply=false}
 		campaign_brand_assets:[],
 	});
 	const deps = {
-		server:{registerTool(name, schema, cb) {assert.equal(name,"manage_zipgrip_pmax_asset_coverage"); handler=cb;}},
 		z:chain,
 		getProductPmaxAssetState:async args => {
 			assert.equal(args.campaignId,"24223451940"); assert.equal(args.assetGroupId,"6745778074"); assert.equal(args.productId,1301);
@@ -56,7 +55,7 @@ function fixture({lostOld=false, existingSitelinks=[], changedBeforeApply=false}
 		toolResult:data=>data,
 		toolError:error=>({error:error.message}),
 	};
-	new Function(...Object.keys(deps),code)(...Object.values(deps));
+	const handler = new Function(...Object.keys(deps),code + "\nreturn runZipGripPmaxCoverage;")(...Object.values(deps));
 	return {run:handler,calls};
 }
 test("audit is read only and preview validates without applying",async()=>{
