@@ -141,11 +141,11 @@ try {
 	assert.ok(toolsText.includes("set_staging_product_publication_guarded"));
 	const decode = text => JSON.parse(text.startsWith("event:") ? text.split("\n").find(line => line.startsWith("data: ")).slice(6) : text);
 	const listedTools = decode(toolsText).result.tools;
-	assert.equal(listedTools.length, 112);
-	assert.equal(new Set(listedTools.map(tool => tool.name )).size, 112);
-	const zipgripCoverage = listedTools.find(tool => tool.name === "manage_zipgrip_pmax_asset_coverage");
+	assert.equal(listedTools.length, 111);
+	assert.equal(new Set(listedTools.map(tool => tool.name )).size, 111);
+	const zipgripCoverage = listedTools.find(tool => tool.name === "bootstrap_google_ads_product_pmax_asset_group_guarded");
 	assert.ok(zipgripCoverage);
-	assert.deepEqual(zipgripCoverage.inputSchema.properties.mode.enum, ["audit", "preview", "apply"]);
+	assert.deepEqual(zipgripCoverage.inputSchema.properties.coverage_repair.properties.mode.enum, ["audit", "preview", "apply"]);
 	assert.equal(listedTools.find(tool => tool.name === "read_idempiere_database").annotations.readOnlyHint, true);
 	const payroll = listedTools.find(tool => tool.name === "read_connecteam_payroll");
 	assert.equal(payroll.annotations.readOnlyHint, true);
