@@ -105,7 +105,7 @@ test("post-write membership/name/status drift is never reported as verified", as
 // Exercise the real server schema, plan builder and verifier, not a test copy.
 const source = await readFile("src/index.ts", "utf8");
 const schemaText = source.slice(source.indexOf("const googleAdsCampaignChangeSchema ="), source.indexOf("async function getGoogleAdsCampaignControlSnapshot("));
-const functions = source.slice(source.indexOf("async function readZipGripRestart("), source.indexOf("const ZIPGRIP_ASSET_REQUIREMENTS ="));
+const functions = source.slice(source.indexOf("async function readGoogleCampaignStatusControl("), source.indexOf("const ZIPGRIP_ASSET_REQUIREMENTS ="));
 const compiled = await transform(schemaText + functions + "\nreturn { schema: googleAdsCampaignChangeSchema, build: buildGoogleAdsCampaignChangePlan, verify: verifyGoogleAdsCampaignChangePlan };", { loader: "ts", format: "cjs", target: "es2022" });
 function integrated(s) {
 	return new Function("z", "googleExactBudgetSchema", "prepareExactBudget", "verifyExactBudget", "googleAdsSearch", "getGoogleAdsConfig", "sha256Hex", compiled.code)(
@@ -132,11 +132,11 @@ const registrations = source.slice(source.indexOf('\tserver.registerTool(\n\t\t"
 const flowCode = await transform(schemaText + functions + registrations + "\nreturn handlers;", { loader: "ts", format: "cjs", target: "es2022" });
 function flow(s, mutate) {
 	const handlers = {};
-	return new Function("z", "googleExactBudgetSchema", "prepareExactBudget", "verifyExactBudget", "googleAdsSearch", "getGoogleAdsConfig", "sha256Hex", "server", "handlers", "googleAdsMutate", "toolResult", "toolError", "GOOGLE_ADS_CAMPAIGN_CHANGE_CONFIRMATION", "GOOGLE_ADS_CAMPAIGN_MAX_DAILY_BUDGET_AUD", "getProductPmaxAssetState", flowCode.code)(
+	return new Function("z", "googleExactBudgetSchema", "prepareExactBudget", "verifyExactBudget", "googleAdsSearch", "getGoogleAdsConfig", "sha256Hex", "server", "handlers", "googleAdsMutate", "toolResult", "toolError", "GOOGLE_ADS_CAMPAIGN_CHANGE_CONFIRMATION", "GOOGLE_ADS_CAMPAIGN_MAX_DAILY_BUDGET_AUD", "getProductPmaxAssetState", "getGoogleAdsCampaignControlSnapshot", flowCode.code)(
 		z, googleExactBudgetSchema, prepareExactBudget, verifyExactBudget, s.search,
 		() => ({ customerId }), (bytes) => createHash("sha256").update(bytes).digest("hex"),
 		{ registerTool: (name, config, fn) => { handlers[name] = (args) => fn(config.inputSchema.parse(args)); } },
-		handlers, mutate, (x) => x, (e) => ({ error: e.message }), "CONFIRM APPLY GOOGLE ADS CAMPAIGN CHANGES", 500, s.pmaxState);
+		handlers, mutate, (x) => x, (e) => ({ error: e.message }), "CONFIRM APPLY GOOGLE ADS CAMPAIGN CHANGES", 500, s.pmaxState, s.controlSnapshot);
 }
 test("actual preview/apply callbacks validateOnly, require confirmation/hash and verify $32; replay refuses a second write", async () => {
 	const s = setup(), calls = [];
@@ -257,4 +257,71 @@ test("ZipGrip restart must match exact identity, sole budget, existing assets an
 	f.brands[0].campaignAsset.resourceName="different link";
 	const r=await api.apply_google_ads_campaign_changes_guarded({changes:[zip],expected_plan_sha256:p.plan_sha256,confirmation:"CONFIRM APPLY GOOGLE ADS CAMPAIGN CHANGES"});
 	assert.match(r.error,/changed after preview/);assert.equal(writes,0);
+});
+
+test("generic campaign pause/resume validates exact shared budget membership and existing child status, changes only the requested parent's status",async()=>{
+	const s=setup(), target=s.state.members[1].campaign, budget=s.state.budget[0].campaignBudget;
+	const children=[{adGroup:{id:"99",resourceName:"customers/6610097637/adGroups/99",status:"ENABLED"}}];
+	const oldSearch=s.search;
+	s.search=async q=>q.includes("FROM ad_group")?structuredClone(children):oldSearch(q);
+	s.controlSnapshot=async(id,name)=>{
+		assert.equal(id,target.id);assert.equal(name,target.name);
+		return {campaign:{id:target.id,name:target.name,status:target.status,resource_name:target.resourceName,advertising_channel_type:"SHOPPING"},
+			budget:{resource_name:budget.resourceName,amount_micros:budget.amountMicros}};
+	};
+	const calls=[];const api=flow(s,async(ops,validateOnly)=>{
+		calls.push({ops,validateOnly});
+		assert.equal(ops.length,1);assert.equal(ops[0].campaignOperation.update.resourceName,target.resourceName);
+		assert.equal(ops[0].campaignOperation.updateMask,"status");if(!validateOnly)target.status=ops[0].campaignOperation.update.status;
+	});
+	const args={action:"SET_CAMPAIGN_STATUS",campaign_id:target.id,expected_campaign_name:target.name,expected_current_status:"PAUSED",new_status:"ENABLED",
+		budget_id:change.budget_id,expected_budget_name:change.expected_budget_name,expected_daily_budget_aud:22,expected_member_campaigns:change.expected_member_campaigns};
+	const p=await api.preview_google_ads_campaign_changes({changes:[args]});
+	assert.equal(p.api_validation_passed,true);
+	assert.equal(target.status,"PAUSED");assert.equal(calls.filter(x=>!x.validateOnly).length,0);
+	children[0].adGroup.status="PAUSED";
+	const stale=await api.apply_google_ads_campaign_changes_guarded({changes:[args],expected_plan_sha256:p.plan_sha256,confirmation:"CONFIRM APPLY GOOGLE ADS CAMPAIGN CHANGES"});
+	assert.ok(stale.error);assert.equal(calls.filter(x=>!x.validateOnly).length,0);
+	children[0].adGroup.status="ENABLED";
+	const r=await api.apply_google_ads_campaign_changes_guarded({changes:[args],expected_plan_sha256:p.plan_sha256,confirmation:"CONFIRM APPLY GOOGLE ADS CAMPAIGN CHANGES"});
+	assert.equal(r.verified,true);assert.equal(target.status,"ENABLED");assert.equal(budget.amountMicros,"22000000");assert.equal(s.state.members[0].campaign.status,"ENABLED");
+	const pause={...args,expected_current_status:"ENABLED",new_status:"PAUSED"};
+	const p2=await api.preview_google_ads_campaign_changes({changes:[pause]});
+	const r2=await api.apply_google_ads_campaign_changes_guarded({changes:[pause],expected_plan_sha256:p2.plan_sha256,confirmation:"CONFIRM APPLY GOOGLE ADS CAMPAIGN CHANGES"});
+	assert.equal(r2.verified,true);assert.equal(target.status,"PAUSED");assert.equal(s.state.members[0].campaign.status,"ENABLED");
+});
+const diagnosticText=source.slice(source.indexOf("const readGoogleAdsOperationsDiagnostic ="),source.indexOf("const registerGoogleAdsPerformanceTool ="));
+const diagnosticCode=await transform(diagnosticText+"\nreturn readGoogleAdsOperationsDiagnostic;",{loader:"ts",format:"cjs",target:"es2022"});
+function diagnostic(search){return new Function("googleAdsSearch","getGoogleAdsConfig",diagnosticCode.code)(search,()=>({customerId}));}
+test("account-wide PMax inventory discovers all groups, separates advertiser and automatic assets and shared scope coverage",async()=>{
+	const g=id=>({campaign:{id:"11",resourceName:"customers/6610097637/campaigns/11",status:"ENABLED"},assetGroup:{id,resourceName:"customers/6610097637/assetGroups/"+id,status:"ENABLED",adStrength:"AVERAGE"}});
+	const link=(id,source,approvalStatus)=>({assetGroup:{id},assetGroupAsset:{fieldType:"YOUTUBE_VIDEO",status:"ENABLED",source,policySummary:{approvalStatus}},asset:{id}});
+	const queries=[];
+	const run=diagnostic(async q=>{
+		queries.push(q);
+		if(q.endsWith("FROM customer"))return [{customer:{id:customerId,currencyCode:"AUD",timeZone:"Australia/Sydney"}}];
+		if(q.includes("FROM asset_group_asset"))return [link("21","ADVERTISER","APPROVED"),link("22","AUTOMATICALLY_CREATED","UNKNOWN")];
+		if(q.includes("FROM asset_group "))return [g("21"),g("22")];
+		if(q.includes("FROM campaign_asset"))return [{campaign:{id:"11"},campaignAsset:{fieldType:"SITELINK",status:"ENABLED"},asset:{id:"3"}}];
+		if(q.includes("FROM customer_asset"))return [];
+		throw new Error("unexpected "+q);
+	});
+	const r=await run({start_date:"2027-01-01",end_date:"2027-01-01",operations_diagnostic:{action:"pmax_inventory"}});
+	assert.equal(r.coverage_complete,true);assert.equal(r.group_count,2);assert.equal(r.groups[0].group_link_counts.YOUTUBE_VIDEO.approved,1);assert.equal(r.groups[1].group_link_counts.YOUTUBE_VIDEO.automatically_created,1);assert.equal(r.groups[1].group_link_counts.YOUTUBE_VIDEO.unknown_policy,1);
+	assert.equal(r.groups[0].campaign_link_counts.SITELINK.enabled,1);
+	assert.ok(queries.every(q=>q.startsWith("SELECT ")));
+	await assert.rejects(run({start_date:"2027-01-01",end_date:"2027-01-01",operations_diagnostic:{action:"pmax_inventory",include_assets:true}}),/exact asset group ID/);
+});
+test("change history and conversion-action diagnostics are bounded, current-account verified, and explicitly report truncated coverage",async()=>{
+	const queries=[];const run=diagnostic(async q=>{
+		queries.push(q);if(q.endsWith("FROM customer"))return [{customer:{id:customerId,currencyCode:"AUD",timeZone:"Australia/Sydney"}}];
+		if(q.includes("FROM change_event"))return Array(1001).fill({changeEvent:{clientType:"GOOGLE_ADS_API"}});
+		if(q.includes("FROM conversion_action"))return [{conversionAction:{id:"1",primaryForGoal:true}}];
+		throw new Error("unexpected "+q);
+	});
+	const r=await run({start_date:"2026-12-27",end_date:"2027-01-01",operations_diagnostic:{action:"change_history"}});
+	assert.equal(r.coverage_complete,false);assert.equal(r.returned_count,1000);assert.ok(!queries[1].includes("user_email"));
+	await assert.rejects(run({start_date:"2026-10-01",end_date:"2027-01-01",operations_diagnostic:{action:"change_history"}}),/1–30/);
+	const v=await run({start_date:"2027-01-01",end_date:"2027-01-01",operations_diagnostic:{action:"conversion_actions"}});
+	assert.equal(v.data[0].conversionAction.primaryForGoal,true);assert.equal(v.coverage_complete,true);
 });
