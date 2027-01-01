@@ -105,7 +105,7 @@ test("post-write membership/name/status drift is never reported as verified", as
 // Exercise the real server schema, plan builder and verifier, not a test copy.
 const source = await readFile("src/index.ts", "utf8");
 const schemaText = source.slice(source.indexOf("const googleAdsCampaignChangeSchema ="), source.indexOf("async function getGoogleAdsCampaignControlSnapshot("));
-const functions = source.slice(source.indexOf("async function buildGoogleAdsCampaignChangePlan("), source.indexOf("const ZIPGRIP_ASSET_REQUIREMENTS ="));
+const functions = source.slice(source.indexOf("async function readZipGripRestart("), source.indexOf("const ZIPGRIP_ASSET_REQUIREMENTS ="));
 const compiled = await transform(schemaText + functions + "\nreturn { schema: googleAdsCampaignChangeSchema, build: buildGoogleAdsCampaignChangePlan, verify: verifyGoogleAdsCampaignChangePlan };", { loader: "ts", format: "cjs", target: "es2022" });
 function integrated(s) {
 	return new Function("z", "googleExactBudgetSchema", "prepareExactBudget", "verifyExactBudget", "googleAdsSearch", "getGoogleAdsConfig", "sha256Hex", compiled.code)(
@@ -132,11 +132,11 @@ const registrations = source.slice(source.indexOf('\tserver.registerTool(\n\t\t"
 const flowCode = await transform(schemaText + functions + registrations + "\nreturn handlers;", { loader: "ts", format: "cjs", target: "es2022" });
 function flow(s, mutate) {
 	const handlers = {};
-	return new Function("z", "googleExactBudgetSchema", "prepareExactBudget", "verifyExactBudget", "googleAdsSearch", "getGoogleAdsConfig", "sha256Hex", "server", "handlers", "googleAdsMutate", "toolResult", "toolError", "GOOGLE_ADS_CAMPAIGN_CHANGE_CONFIRMATION", "GOOGLE_ADS_CAMPAIGN_MAX_DAILY_BUDGET_AUD", flowCode.code)(
+	return new Function("z", "googleExactBudgetSchema", "prepareExactBudget", "verifyExactBudget", "googleAdsSearch", "getGoogleAdsConfig", "sha256Hex", "server", "handlers", "googleAdsMutate", "toolResult", "toolError", "GOOGLE_ADS_CAMPAIGN_CHANGE_CONFIRMATION", "GOOGLE_ADS_CAMPAIGN_MAX_DAILY_BUDGET_AUD", "getProductPmaxAssetState", flowCode.code)(
 		z, googleExactBudgetSchema, prepareExactBudget, verifyExactBudget, s.search,
 		() => ({ customerId }), (bytes) => createHash("sha256").update(bytes).digest("hex"),
 		{ registerTool: (name, config, fn) => { handlers[name] = (args) => fn(config.inputSchema.parse(args)); } },
-		handlers, mutate, (x) => x, (e) => ({ error: e.message }), "CONFIRM APPLY GOOGLE ADS CAMPAIGN CHANGES", 500);
+		handlers, mutate, (x) => x, (e) => ({ error: e.message }), "CONFIRM APPLY GOOGLE ADS CAMPAIGN CHANGES", 500, s.pmaxState);
 }
 test("actual preview/apply callbacks validateOnly, require confirmation/hash and verify $32; replay refuses a second write", async () => {
 	const s = setup(), calls = [];
@@ -194,4 +194,67 @@ test("post-write read failure restores exact original budget, but concurrent ext
 		assert.equal(writes, concurrent ? 1 : 2);
 		assert.equal(s.state.budget[0].campaignBudget.amountMicros, concurrent ? "35000000" : "22000000");
 	}
+});
+
+const zip = {action:"ENABLE_ZIPGRIP_CAMPAIGN", campaign_id:"24223451940", expected_campaign_name:"BM Online PMax — ZipGrip", expected_daily_budget_aud:30};
+function zipFixture() {
+	const s = setup();
+	const budget = s.state.budget[0].campaignBudget;
+	Object.assign(budget,{id:"15856078709",resourceName:"customers/6610097637/campaignBudgets/15856078709",name:zip.expected_campaign_name,amountMicros:"30000000",explicitlyShared:false});
+	const member = {id:zip.campaign_id,name:zip.expected_campaign_name,resourceName:"customers/6610097637/campaigns/24223451940",campaignBudget:budget.resourceName,status:"PAUSED"};
+	s.state.members = [{campaign:member}];
+	const videos = ["452593033082","452763438246","452763677106"].map(id=>({asset:{id},assetGroupAsset:{resourceName:"group/"+id,status:"ENABLED",fieldType:"YOUTUBE_VIDEO",policySummary:{approvalStatus:"APPROVED"}}}));
+	const image = {asset:{id:"452674220798"},assetGroupAsset:{resourceName:"group/image",status:"ENABLED",fieldType:"MARKETING_IMAGE"}};
+	const brands = ["452674193243","452674196756","452674220816","452674220885","452674220975","452843198544"].map(id=>({asset:{id},campaignAsset:{resourceName:"campaign/"+id,status:"ENABLED",fieldType:"SITELINK"}}));
+	brands.push({asset:{id:"452674196750"},campaignAsset:{resourceName:"campaign/logo",status:"ENABLED",fieldType:"LANDSCAPE_LOGO"}});
+	const group = {resourceName:"customers/6610097637/assetGroups/6745778074",name:"ZipGrip blinds",status:"ENABLED",finalUrls:["https://online.blindmotion.com.au/zipsided-outdoor-blinds/"]};
+	s.pmaxState = async args => {
+		assert.equal(args.campaignId,zip.campaign_id);
+		assert.equal(args.assetGroupId,"6745778074");
+		assert.equal(args.allowExistingZipGrip,true);
+		return {campaign:{...member,advertisingChannelType:"PERFORMANCE_MAX"}, asset_group:group, minimum_complete:true,
+			brand_guidelines_enabled:true,asset_group_assets:[...videos,image],campaign_brand_assets:brands};
+	};
+	return {s,member,budget,group,brands,videos};
+}
+test("exact ZipGrip status-only restart validates and independently verifies without changing budget, links or other campaigns", async () => {
+	const f=zipFixture(), calls=[];
+	const api=flow(f.s,async (ops,validateOnly)=>{
+		calls.push({ops,validateOnly});
+		assert.deepEqual(ops,[{campaignOperation:{update:{resourceName:f.member.resourceName,status:"ENABLED"},updateMask:"status"}}]);
+		if(!validateOnly) f.member.status="ENABLED";
+	});
+	const p=await api.preview_google_ads_campaign_changes({changes:[zip]});
+	assert.equal(p.api_validation_passed,true);
+	assert.equal(p.changes[0].before_daily_budget_aud,30);
+	assert.equal(p.changes[0].after_daily_budget_aud,30);
+	assert.equal(f.member.status,"PAUSED");
+	const r=await api.apply_google_ads_campaign_changes_guarded({changes:[zip],expected_plan_sha256:p.plan_sha256,confirmation:"CONFIRM APPLY GOOGLE ADS CAMPAIGN CHANGES"});
+	assert.equal(r.verified,true);assert.equal(r.updated,true);
+	assert.equal(f.member.status,"ENABLED");assert.equal(f.budget.amountMicros,"30000000");
+	assert.equal(calls.filter(x=>!x.validateOnly).length,1);
+	const again=await api.apply_google_ads_campaign_changes_guarded({changes:[zip],expected_plan_sha256:p.plan_sha256,confirmation:"CONFIRM APPLY GOOGLE ADS CAMPAIGN CHANGES"});
+	assert.ok(again.error);assert.equal(calls.filter(x=>!x.validateOnly).length,1);
+});
+test("ZipGrip restart must match exact identity, sole budget, existing assets and current hash; cannot combine changes",async()=>{
+	for(const edit of [
+		f=>{f.budget.amountMicros="31000000";},
+		f=>{f.budget.explicitlyShared=true;},
+		f=>{f.member.status="ENABLED";},
+		f=>{f.group.status="PAUSED";},
+		f=>{f.brands.pop();},
+		f=>{f.videos[0].assetGroupAsset.policySummary.approvalStatus="DISAPPROVED";},
+	]){
+		const f=zipFixture(); edit(f);let writes=0;
+		const api=flow(f.s,async()=>{writes++;});
+		assert.ok((await api.preview_google_ads_campaign_changes({changes:[zip]})).error);assert.equal(writes,0);
+	}
+	const f=zipFixture();let writes=0;const api=flow(f.s,async(_ops,validateOnly)=>{if(!validateOnly)writes++;});
+	assert.throws(()=>api.preview_google_ads_campaign_changes({changes:[{...zip,campaign_id:"123"}]}));
+	assert.throws(()=>api.preview_google_ads_campaign_changes({changes:[{...zip,expected_daily_budget_aud:31}]}));
+	assert.ok((await api.preview_google_ads_campaign_changes({changes:[zip,zip]})).error);
+	const p=await api.preview_google_ads_campaign_changes({changes:[zip]});
+	f.brands[0].campaignAsset.resourceName="different link";
+	const r=await api.apply_google_ads_campaign_changes_guarded({changes:[zip],expected_plan_sha256:p.plan_sha256,confirmation:"CONFIRM APPLY GOOGLE ADS CAMPAIGN CHANGES"});
+	assert.match(r.error,/changed after preview/);assert.equal(writes,0);
 });
