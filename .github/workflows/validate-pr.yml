@@ -84,6 +84,9 @@ jobs:
       - name: Test exact Google budget controls
         run: node --experimental-strip-types --test scripts/test-google-budget-controls.mjs
 
+      - name: Test guarded existing Google PMax asset identity
+        run: node --experimental-strip-types --test scripts/test-pmax-asset-identity.mjs
+
       - name: Test Meta comment reads and guarded pricing replies
         run: npm run test:meta-comments
 
