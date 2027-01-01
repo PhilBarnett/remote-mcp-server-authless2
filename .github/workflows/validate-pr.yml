@@ -87,6 +87,9 @@ jobs:
       - name: Test guarded existing Google PMax asset identity
         run: node --experimental-strip-types --test scripts/test-pmax-asset-identity.mjs
 
+      - name: Test ZipGrip additive asset coverage guards
+        run: node --test scripts/test-zipgrip-pmax-coverage.mjs
+
       - name: Test Meta comment reads and guarded pricing replies
         run: npm run test:meta-comments
 
