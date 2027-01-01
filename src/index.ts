@@ -11068,7 +11068,7 @@ function createServer() {
 					const state = await getProductPmaxAssetState(stateArgs);
 					if (state.asset_group?.name !== "ZipGrip blinds" || !state.brand_guidelines_enabled) throw new Error("Unexpected ZipGrip identity or brand asset ownership.");
 					const campaignSitelinks = await googleAdsSearch(
-						"SELECT campaign_asset.resource_name, campaign_asset.status, campaign_asset.primary_status, campaign_asset.primary_status_reasons, " + sitelinkColumns +
+						"SELECT campaign.id, campaign_asset.resource_name, campaign_asset.status, campaign_asset.primary_status, campaign_asset.primary_status_reasons, " + sitelinkColumns +
 						" FROM campaign_asset WHERE campaign.id = " + campaignId + " AND campaign_asset.field_type = 'SITELINK' AND campaign_asset.status != 'REMOVED'");
 					const customerSitelinks = await googleAdsSearch(
 						"SELECT customer_asset.resource_name, customer_asset.status, customer_asset.primary_status, customer_asset.primary_status_reasons, " + sitelinkColumns +

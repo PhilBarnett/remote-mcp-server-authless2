@@ -33,7 +33,10 @@ function fixture({lostOld=false, existingSitelinks=[], changedBeforeApply=false}
 			return s;
 		},
 		googleAdsSearch:async query => {
-			if(query.includes("FROM campaign_asset")) return existingSitelinks;
+			if(query.includes("FROM campaign_asset")) {
+				assert.match(query, /^SELECT campaign\.id,/);
+				return existingSitelinks;
+			}
 			if(query.includes("FROM customer_asset")) return [];
 			if(query.includes("asset.id = 99")) return [{asset:image}];
 			if(query.includes("FROM asset")) return [];
