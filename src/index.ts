@@ -7,6 +7,7 @@ import { googleExactBudgetSchema, prepareExactBudget, verifyExactBudget } from "
 import { idempiereDbSchema, readIdempiereDb, type DbEnv } from "./tools/idempiere-db";
 import { clickupCoordinatorSchema, runClickUpCoordinator, type ClickUpCoordinatorEnv } from "./tools/clickup-coordinator";
 import { googleBudgetDiagnostics } from "./tools/google-budget-diagnostics";
+import { pmaxAssetGroupAccessAllowed } from "./tools/pmax-asset-identity";
 import { metaCommentsSchema, createCommentReader, readMetaComments } from "./tools/meta-comments";
 import { metaSpendLimitSchema, manageMetaSpendLimit } from "./tools/meta-spend-limit";
 import { updateSampleRouting } from "./tools/sample-routing-update";
@@ -4210,6 +4211,7 @@ async function getProductPmaxAssetState(args: {
 	campaignId: string;
 	assetGroupId: string;
 	requirePaused?: boolean;
+	allowExistingZipGrip?: boolean;
 }) {
 	const identity = await getProductPmaxIdentity(
 		args.productId,
@@ -4239,10 +4241,23 @@ async function getProductPmaxAssetState(args: {
 		campaign?.name !== identity.campaignName ||
 		campaign?.advertisingChannelType !== "PERFORMANCE_MAX" ||
 		String(assetGroup?.id) !== args.assetGroupId ||
-		assetGroup?.name !== identity.assetGroupName ||
+		campaign?.resourceName !== productPmaxCampaignResource(args.campaignId) ||
+		assetGroup?.resourceName !== productPmaxAssetGroupResource(args.assetGroupId) ||
 		assetGroup?.finalUrls?.length !== 1 ||
 		assetGroup.finalUrls[0] !== identity.finalUrl ||
-		(requirePaused && (campaign?.status !== "PAUSED" || assetGroup?.status !== "PAUSED"))
+		!pmaxAssetGroupAccessAllowed({
+			customerId: getGoogleAdsConfig().customerId,
+			productId: args.productId,
+			campaignLabel: args.campaignLabel,
+			campaignId: args.campaignId,
+			assetGroupId: args.assetGroupId,
+			expectedName: identity.assetGroupName,
+			actualName: assetGroup?.name,
+			campaignStatus: campaign?.status,
+			assetGroupStatus: assetGroup?.status,
+			requirePaused,
+			allowExistingZipGrip: args.allowExistingZipGrip === true,
+		})
 	) {
 		throw new Error(
 			"Refusing product PMax access: campaign, asset group, landing page or paused state did not match.",
@@ -11003,6 +11018,7 @@ function createServer() {
 					campaignId: campaign_id,
 					assetGroupId: asset_group_id,
 					requirePaused: require_paused,
+					allowExistingZipGrip: true,
 				});
 				return toolResult({
 					...state,
@@ -11269,21 +11285,34 @@ function createServer() {
 					campaignLabel: campaign_label,
 					campaignId: campaign_id,
 					assetGroupId: asset_group_id,
+					allowExistingZipGrip: true,
 				};
 				const before = await getProductPmaxAssetState(stateArgs);
 				if (new Set(videos.map((video) => video.youtube_video_id)).size !== videos.length) {
 					throw new Error("Duplicate YouTube video IDs are not allowed.");
 				}
-				const linked = new Set(
-					before.asset_group_assets
-						.filter((row: any) => row.assetGroupAsset?.fieldType === "YOUTUBE_VIDEO")
-						.map((row: any) => row.asset?.youtubeVideoAsset?.youtubeVideoId),
+				const existingVideos = before.asset_group_assets.filter(
+					(row: any) => row.assetGroupAsset?.fieldType === "YOUTUBE_VIDEO",
 				);
+				const requestedIds = new Set(videos.map((video) => video.youtube_video_id));
+				if (existingVideos.some((row: any) =>
+					requestedIds.has(row.asset?.youtubeVideoAsset?.youtubeVideoId) &&
+					row.assetGroupAsset?.status !== "ENABLED"
+				)) {
+					throw new Error("A requested YouTube asset already has a non-enabled link; refusing to silently activate or duplicate it.");
+				}
+				const linked = new Set(existingVideos.map(
+					(row: any) => row.asset?.youtubeVideoAsset?.youtubeVideoId,
+				));
 				const additions = videos.filter((video) => !linked.has(video.youtube_video_id));
 				if (additions.length === 0) {
 					return toolResult({
 						created_or_linked: false,
-						reason: "Every supplied video is already linked.",
+						reason: "Every supplied video already has an enabled link.",
+						verified_links: existingVideos.filter((row: any) =>
+							requestedIds.has(row.asset?.youtubeVideoAsset?.youtubeVideoId)),
+						campaign_status: before.campaign?.status,
+						asset_group_status: before.asset_group?.status,
 						activation_performed: false,
 					});
 				}
@@ -11331,12 +11360,36 @@ function createServer() {
 					});
 				}
 				await googleAdsMutate(operations, true);
+				// Recheck the exact identity and serving state after validation, before the write.
+				const preApply = await getProductPmaxAssetState(stateArgs);
+				if (preApply.campaign?.status !== before.campaign?.status ||
+					preApply.asset_group?.status !== before.asset_group?.status ||
+					(preApply.counts.YOUTUBE_VIDEO ?? 0) !== (before.counts.YOUTUBE_VIDEO ?? 0)
+				) throw new Error("PMax campaign, group or video inventory changed after validation; refresh and retry.");
+				const preApplyLinkedIds = new Set(preApply.asset_group_assets
+					.filter((row: any) => row.assetGroupAsset?.fieldType === "YOUTUBE_VIDEO")
+					.map((row: any) => row.asset?.youtubeVideoAsset?.youtubeVideoId));
+				if (preApplyLinkedIds.size !== linked.size ||
+					[...linked].some((id) => !preApplyLinkedIds.has(id))) {
+					throw new Error("PMax linked video identities changed after validation; refresh and retry.");
+				}
 				const mutation = await googleAdsMutate(operations, false);
 				const after = await getProductPmaxAssetState(stateArgs);
+				const verifiedLinks = after.asset_group_assets.filter((row: any) =>
+					row.assetGroupAsset?.fieldType === "YOUTUBE_VIDEO" &&
+					row.assetGroupAsset?.status === "ENABLED" &&
+					requestedIds.has(row.asset?.youtubeVideoAsset?.youtubeVideoId));
+				if (after.campaign?.status !== before.campaign?.status ||
+					after.asset_group?.status !== before.asset_group?.status ||
+					new Set(verifiedLinks.map((row: any) => row.asset?.youtubeVideoAsset?.youtubeVideoId)).size !== requestedIds.size
+				) throw new Error("Asset mutation returned but independent link/status verification failed; inspect current state before retrying.");
 				return toolResult({
 					created_or_linked: true,
 					activation_performed: false,
 					api_validation_passed_before_creation: true,
+					verified_links: verifiedLinks,
+					campaign_status: after.campaign?.status,
+					asset_group_status: after.asset_group?.status,
 					videos: summary,
 					google_ad_strength: after.asset_group?.adStrength,
 					mutation_response_count: mutation.mutateOperationResponses?.length ?? 0,
